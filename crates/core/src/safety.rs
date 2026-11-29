@@ -1,0 +1,91 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crate::model::ZoneId;
+
+/// Safety violation that triggers an immediate zone or global shutoff.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SafetyTrip {
+    #[error("zone {zone:?} exceeded hard max runtime fuse ({max_secs}s)")]
+    MaxRuntimeExceeded { zone: ZoneId, max_secs: u32 },
+    #[error("freeze guard active ({temp_c_tenths} tenths °C)")]
+    FreezeGuard { temp_c_tenths: i16 },
+    #[error("high wind guard active ({wind_kph} km/h)")]
+    HighWindGuard { wind_kph: u16 },
+    #[error("flow leak or burst detected ({flow_lpm_tenths} tenths L/min)")]
+    FlowAnomaly { flow_lpm_tenths: u32 },
+}
+
+/// Enforces hard per-zone maximum continuous runtime fuses independent of schedule logic.
+#[derive(Debug, Default)]
+pub struct RuntimeFuseGuard {
+    active_since: HashMap<ZoneId, Instant>,
+    max_runtime: HashMap<ZoneId, Duration>,
+    default_max: Duration,
+}
+
+impl RuntimeFuseGuard {
+    pub fn new(default_max: Duration) -> Self {
+        Self {
+            active_since: HashMap::new(),
+            max_runtime: HashMap::new(),
+            default_max,
+        }
+    }
+
+    pub fn set_zone_limit(&mut self, zone: ZoneId, max_runtime: Duration) {
+        self.max_runtime.insert(zone, max_runtime);
+    }
+
+    /// Synchronize active timestamps with the currently energized zones.
+    pub fn observe_active(&mut self, active_zones: &[ZoneId], now: Instant) {
+        self.active_since.retain(|z, _| active_zones.contains(z));
+        for &z in active_zones {
+            self.active_since.entry(z).or_insert(now);
+        }
+    }
+
+    /// Returns any zones that have breached their hard runtime fuse.
+    pub fn check_trips(&self, now: Instant) -> Vec<SafetyTrip> {
+        let mut trips = Vec::new();
+        for (&zone, &started_at) in &self.active_since {
+            let limit = self
+                .max_runtime
+                .get(&zone)
+                .copied()
+                .unwrap_or(self.default_max);
+            if now.saturating_duration_since(started_at) >= limit {
+                trips.push(SafetyTrip::MaxRuntimeExceeded {
+                    zone,
+                    max_secs: limit.as_secs() as u32,
+                });
+            }
+        }
+        trips
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuse_trips_after_max_runtime() {
+        let mut guard = RuntimeFuseGuard::new(Duration::from_secs(60));
+        let z1 = ZoneId(1);
+        guard.set_zone_limit(z1, Duration::from_secs(30));
+
+        let t0 = Instant::now();
+        guard.observe_active(&[z1], t0);
+        assert!(guard.check_trips(t0 + Duration::from_secs(29)).is_empty());
+
+        let trips = guard.check_trips(t0 + Duration::from_secs(30));
+        assert_eq!(
+            trips,
+            vec![SafetyTrip::MaxRuntimeExceeded {
+                zone: z1,
+                max_secs: 30,
+            }]
+        );
+    }
+}
