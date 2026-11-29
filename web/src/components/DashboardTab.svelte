@@ -143,9 +143,14 @@
     </div>
   </section>
 
-  <!-- Zones Grid -->
-  <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-    {#each zones as z (z.id)}
+  <!-- Zones Grid (only enabled zones) -->
+  {#if zones.filter((z) => z.enabled).length === 0}
+    <section class="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+      No zones are currently enabled. Enable zones in the <strong>Settings</strong> tab.
+    </section>
+  {:else}
+    <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {#each zones.filter((z) => z.enabled) as z (z.id)}
       {@const active = snapshot.active_zones.includes(z.id)}
       {@const qItem = queueItemFor(z.id)}
       <div
@@ -221,7 +226,8 @@
         {/if}
       </div>
     {/each}
-  </section>
+    </section>
+  {/if}
 
   <!-- Dry-Run Simulator Controls -->
   {#if snapshot.dry_run}
