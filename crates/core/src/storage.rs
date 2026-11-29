@@ -468,10 +468,10 @@ impl Store {
 
         let mut recent_stmt = self.conn.prepare(
             "SELECT id, zone_id, zone_name, started_at, ended_at, duration_secs, flow_liters, source \
-             FROM run_log ORDER BY id DESC LIMIT 50",
+             FROM run_log WHERE started_at >= ?1 ORDER BY id DESC LIMIT 200",
         )?;
         let recent_runs: Vec<RunLogEntry> = recent_stmt
-            .query_map([], |r| {
+            .query_map(params![since], |r| {
                 let s_str: String = r.get(3)?;
                 let e_str: String = r.get(4)?;
                 Ok(RunLogEntry {
@@ -588,6 +588,30 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn update_user_password(
+        &self,
+        username: &str,
+        new_password_hash: &str,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE users SET password_hash = ?2 WHERE username = ?1",
+            params![username, new_password_hash],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_all_sessions(&self) -> Result<usize, StorageError> {
+        let deleted = self.conn.execute("DELETE FROM sessions", [])?;
+        Ok(deleted)
+    }
+
+    /// Removes all administrator accounts and active sessions so first-run setup can recreate them.
+    pub fn reset_all_users_and_sessions(&self) -> Result<(usize, usize), StorageError> {
+        let sessions_deleted = self.conn.execute("DELETE FROM sessions", [])?;
+        let users_deleted = self.conn.execute("DELETE FROM users", [])?;
+        Ok((users_deleted, sessions_deleted))
+    }
 }
 
 #[cfg(test)]
@@ -685,5 +709,31 @@ mod tests {
             .ensure_default_zones(8)
             .expect("seed zones after migration");
         assert_eq!(zones.len(), 8);
+    }
+
+    #[test]
+    fn password_update_and_admin_reset() {
+        let store = Store::open_in_memory().unwrap();
+        let uid = store.create_user("admin", "hash-v1").unwrap();
+        store
+            .create_session("tok1", uid, Utc::now() + chrono::Duration::days(1))
+            .unwrap();
+        assert!(store.validate_session("tok1").unwrap().is_some());
+
+        assert!(store.update_user_password("admin", "hash-v2").unwrap());
+        assert_eq!(
+            store
+                .find_user_by_username("admin")
+                .unwrap()
+                .unwrap()
+                .password_hash,
+            "hash-v2"
+        );
+        assert_eq!(store.delete_all_sessions().unwrap(), 1);
+        assert!(store.validate_session("tok1").unwrap().is_none());
+
+        let (users_del, _) = store.reset_all_users_and_sessions().unwrap();
+        assert_eq!(users_del, 1);
+        assert!(!store.has_any_user().unwrap());
     }
 }

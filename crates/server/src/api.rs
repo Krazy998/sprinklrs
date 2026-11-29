@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::SET_COOKIE;
+use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
@@ -12,11 +12,12 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sprinklrs_core::model::{
-    AnalyticsSummary, ControllerSnapshot, DayPreview, MqttSettings, Program, SystemSettings,
-    ZoneConfig, ZoneId,
+    AnalyticsSummary, ControllerSnapshot, DayPreview, MqttSettings, Program, SensorSettings,
+    SystemSettings, TlsMode, TlsSettings, ZoneConfig, ZoneId,
 };
 use sprinklrs_core::scheduler::preview_7_days;
 use sprinklrs_core::weather::{fetch_open_meteo, WeatherPolicy, WeatherSnapshot};
+use sprinklrs_hardware::sensors::{build_sensor_driver, SensorReadings};
 use sprinklrs_updater::github::{
     download_and_verify_release, fetch_latest_release, is_newer_version,
 };
@@ -31,6 +32,7 @@ use crate::auth::{
 };
 use crate::state::AppState;
 use crate::system::{collect_system_info, SystemInfoResponse};
+use crate::tls;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
 
@@ -51,6 +53,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/change-password", post(auth_change_password))
         // Protected live status & WebSocket
         .route("/api/status", get(status))
         .route("/api/ws", get(ws_handler))
@@ -82,6 +85,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/settings/boards", put(update_boards_settings))
         .route("/api/settings/weather", put(update_weather_settings))
         .route("/api/settings/mqtt", put(update_mqtt_settings))
+        .route("/api/settings/sensors", put(update_sensor_settings))
+        .route("/api/settings/tls", put(update_tls_settings))
+        .route("/api/settings/tls/cert", get(download_tls_cert))
         // System diagnostics & GPIO inspector
         .route("/api/system", get(get_system_info))
         // Updater
@@ -162,10 +168,11 @@ struct CredentialsReq {
     password: String,
 }
 
-fn build_session_cookie(raw_token: &str, max_age_secs: i64) -> HeaderMap {
+fn build_session_cookie(raw_token: &str, max_age_secs: i64, secure: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
+    let secure_attr = if secure { "; Secure" } else { "" };
     let val = format!(
-        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
     );
     if let Ok(hv) = HeaderValue::from_str(&val) {
         headers.insert(SET_COOKIE, hv);
@@ -214,7 +221,7 @@ async fn auth_setup(
     }
 
     info!(username, "created initial administrator account");
-    let headers = build_session_cookie(&raw_token, 30 * 86400);
+    let headers = build_session_cookie(&raw_token, 30 * 86400, state.tls_active);
     Ok((
         headers,
         Json(AuthStatusResponse {
@@ -260,7 +267,7 @@ async fn auth_login(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
-    let headers = build_session_cookie(&raw_token, 30 * 86400);
+    let headers = build_session_cookie(&raw_token, 30 * 86400, state.tls_active);
     Ok((
         headers,
         Json(AuthStatusResponse {
@@ -289,7 +296,84 @@ async fn auth_logout(
             }
         }
     }
-    (build_session_cookie("", 0), StatusCode::NO_CONTENT)
+    (
+        build_session_cookie("", 0, state.tls_active),
+        StatusCode::NO_CONTENT,
+    )
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChangePasswordReq>,
+) -> Result<(HeaderMap, Json<AuthStatusResponse>), (StatusCode, Json<ErrorBody>)> {
+    if req.new_password.len() < 8 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "new password must be at least 8 characters",
+        ));
+    }
+
+    let user = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .find_user_by_username(&auth.principal)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    let Some(user) = user else {
+        return Err(api_err(StatusCode::NOT_FOUND, "user account not found"));
+    };
+
+    if !verify_password(&req.current_password, &user.password_hash) {
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "current password is incorrect",
+        ));
+    }
+
+    let new_hash = hash_password(&req.new_password)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let raw_token = generate_secret_token();
+    let tok_hash = hash_token(&raw_token);
+    let expires = Utc::now() + chrono::Duration::days(30);
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .update_user_password(&user.username, &new_hash)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .delete_all_sessions()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .create_session(&tok_hash, user.id, expires)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    info!(username = %user.username, "administrator password updated; old sessions invalidated");
+    let headers = build_session_cookie(&raw_token, 30 * 86400, state.tls_active);
+    Ok((
+        headers,
+        Json(AuthStatusResponse {
+            setup_required: false,
+            authenticated: true,
+            username: Some(user.username),
+            dry_run: state.dry_run,
+        }),
+    ))
 }
 
 // ---- Live Status & WebSocket ----
@@ -924,6 +1008,189 @@ async fn update_mqtt_settings(
     }
     state.broadcast_snapshot();
     Ok(Json(updated))
+}
+
+async fn update_sensor_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(sensors_cfg): Json<SensorSettings>,
+) -> ApiResult<SystemSettings> {
+    if !sensors_cfg.flow_pulses_per_liter.is_finite() || sensors_cfg.flow_pulses_per_liter < 1.0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "pulse flow meter rate must be at least 1.0 pulses/L",
+        ));
+    }
+    if !sensors_cfg.leak_threshold_lpm.is_finite() || sensors_cfg.leak_threshold_lpm < 0.0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "leak threshold must be >= 0 L/min",
+        ));
+    }
+    if !sensors_cfg.burst_threshold_lpm.is_finite() || sensors_cfg.burst_threshold_lpm <= 0.0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "burst cutoff threshold must be > 0 L/min",
+        ));
+    }
+
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.sensors = sensors_cfg;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings
+    };
+
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
+    }
+
+    // Hot-reload live GPIO/simulated sensor driver so pin/rate/enable changes take effect immediately.
+    let new_driver = build_sensor_driver(state.dry_run, &updated.sensors);
+    if let Ok(mut drv) = state.sensors.lock() {
+        *drv = new_driver;
+    }
+    if let Ok(mut readings) = state.last_sensor_readings.lock() {
+        *readings = SensorReadings::default();
+    }
+
+    info!(
+        rain_enabled = updated.sensors.rain_enabled,
+        soil_enabled = updated.sensors.soil_enabled,
+        flow_enabled = updated.sensors.flow_enabled,
+        flow_pulses_per_liter = updated.sensors.flow_pulses_per_liter,
+        "updated sensor configuration and reloaded sensor driver"
+    );
+    state.broadcast_snapshot();
+    Ok(Json(updated))
+}
+
+#[derive(Serialize)]
+struct TlsUpdateResp {
+    settings: SystemSettings,
+    tls_active: bool,
+    restart_required: bool,
+    auto_restarting: bool,
+}
+
+async fn update_tls_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(mut incoming): Json<TlsSettings>,
+) -> ApiResult<TlsUpdateResp> {
+    let (updated, prev_tls) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let prev = settings.tls.clone();
+
+        // Preserve previously stored custom PEM if left blank when re-saving custom mode.
+        if incoming.mode == TlsMode::Custom {
+            if incoming
+                .custom_cert_pem
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                incoming.custom_cert_pem = prev.custom_cert_pem.clone();
+            }
+            if incoming
+                .custom_key_pem
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                incoming.custom_key_pem = prev.custom_key_pem.clone();
+            }
+        }
+
+        if incoming.enabled {
+            match incoming.mode {
+                TlsMode::Custom => {
+                    let cert = incoming.custom_cert_pem.as_deref().unwrap_or_default();
+                    let key = incoming.custom_key_pem.as_deref().unwrap_or_default();
+                    tls::validate_pem_pair(cert, key)
+                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+                }
+                TlsMode::SelfSigned => {
+                    tls::ensure_self_signed_cert(&state.data_dir, &tls::detect_hostname())
+                        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+            }
+        }
+
+        settings.tls = incoming;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (settings, prev)
+    };
+
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
+    }
+
+    let restart_required =
+        updated.tls.enabled != state.tls_active || (updated.tls.enabled && updated.tls != prev_tls);
+    let auto_restarting = if restart_required {
+        state.schedule_systemd_restart("HTTPS/TLS configuration updated")
+    } else {
+        false
+    };
+
+    info!(
+        tls_enabled = updated.tls.enabled,
+        tls_mode = ?updated.tls.mode,
+        restart_required,
+        auto_restarting,
+        "updated HTTPS/TLS configuration"
+    );
+
+    Ok(Json(TlsUpdateResp {
+        settings: updated,
+        tls_active: state.tls_active,
+        restart_required,
+        auto_restarting,
+    }))
+}
+
+async fn download_tls_cert(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Result<(HeaderMap, String), (StatusCode, Json<ErrorBody>)> {
+    let tls_cfg = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .load_settings()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .tls;
+
+    let cert_pem = tls::active_cert_pem(&tls_cfg, &state.data_dir)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-pem-file"),
+    );
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"sprinklrs.crt\""),
+    );
+    Ok((headers, cert_pem))
 }
 
 // ---- System Diagnostics & GPIO Inspector ----

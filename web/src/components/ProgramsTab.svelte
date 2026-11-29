@@ -13,6 +13,8 @@
 
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
+  let editingId = $state<number | null>(null);
+  let editingEnabled = $state(true);
   let name = $state('Morning Lawn');
   let cadenceType = $state<'weekly' | 'interval' | 'odd_days' | 'even_days'>('weekly');
   let daysMask = $state(0b01010101);
@@ -29,11 +31,69 @@
   let stepDurations = $state<Record<number, number>>({ 1: 10 });
   let error = $state<string | null>(null);
 
+  function resetForm() {
+    editingId = null;
+    editingEnabled = true;
+    name = 'Morning Lawn';
+    cadenceType = 'weekly';
+    daysMask = 0b01010101;
+    intervalDays = 2;
+    anchorYmd = new Date().toISOString().slice(0, 10);
+    startType = 'sunrise_offset';
+    hour = 6;
+    minute = 0;
+    solarOffset = -15;
+    enableCycleSoak = false;
+    cycleMins = 10;
+    soakMins = 15;
+    useWeather = true;
+    stepDurations = { 1: 10 };
+    error = null;
+  }
+
+  function startEdit(p: Program) {
+    error = null;
+    editingId = p.id;
+    editingEnabled = p.enabled;
+    name = p.name;
+
+    cadenceType = p.cadence.type;
+    if (p.cadence.type === 'weekly') {
+      daysMask = p.cadence.days_mask;
+    } else if (p.cadence.type === 'interval') {
+      intervalDays = p.cadence.interval_days;
+      anchorYmd = p.cadence.anchor_ymd;
+    }
+
+    startType = p.start.type;
+    if (p.start.type === 'fixed_time') {
+      hour = p.start.hour;
+      minute = p.start.minute;
+    } else {
+      solarOffset = p.start.offset_minutes;
+    }
+
+    if (p.cycle_soak) {
+      enableCycleSoak = true;
+      cycleMins = Math.max(1, Math.round(p.cycle_soak.cycle_secs / 60));
+      soakMins = Math.max(1, Math.round(p.cycle_soak.soak_secs / 60));
+    } else {
+      enableCycleSoak = false;
+    }
+
+    useWeather = p.use_weather;
+    const nextSteps: Record<number, number> = {};
+    for (const s of p.steps) {
+      nextSteps[s.zone_id] = Math.round((s.duration_secs / 60) * 10) / 10;
+    }
+    stepDurations = nextSteps;
+  }
+
   function toggleDay(bit: number) {
     daysMask = daysMask ^ (1 << bit);
   }
 
-  async function createProgram(e: SubmitEvent) {
+  async function saveProgram(e: SubmitEvent) {
     e.preventDefault();
     error = null;
     const steps = Object.entries(stepDurations)
@@ -57,25 +117,35 @@
         ? { type: 'fixed_time', hour, minute }
         : { type: startType, offset_minutes: solarOffset };
 
+    const payload = {
+      id: editingId ?? 0,
+      name,
+      enabled: editingId !== null ? editingEnabled : true,
+      cadence,
+      start,
+      cycle_soak: enableCycleSoak
+        ? { cycle_secs: cycleMins * 60, soak_secs: soakMins * 60 }
+        : null,
+      use_weather: useWeather,
+      steps,
+    };
+
     try {
-      await apiFetch('/api/programs', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: 0,
-          name,
-          enabled: true,
-          cadence,
-          start,
-          cycle_soak: enableCycleSoak
-            ? { cycle_secs: cycleMins * 60, soak_secs: soakMins * 60 }
-            : null,
-          use_weather: useWeather,
-          steps,
-        }),
-      });
+      if (editingId !== null) {
+        await apiFetch(`/api/programs/${editingId}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        resetForm();
+      } else {
+        await apiFetch('/api/programs', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      }
       onRefresh();
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to create program';
+      error = err instanceof Error ? err.message : 'Failed to save program';
     }
   }
 
@@ -84,6 +154,9 @@
       method: 'PUT',
       body: JSON.stringify({ ...p, enabled: !p.enabled }),
     });
+    if (editingId === p.id) {
+      editingEnabled = !p.enabled;
+    }
     onRefresh();
   }
 
@@ -94,6 +167,9 @@
 
   async function remove(id: number) {
     await apiFetch(`/api/programs/${id}`, { method: 'DELETE' });
+    if (editingId === id) {
+      resetForm();
+    }
     onRefresh();
   }
 </script>
@@ -108,7 +184,11 @@
       </div>
     {:else}
       {#each programs as p (p.id)}
-        <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div
+          class="rounded-xl border bg-slate-900/70 p-4 transition {editingId === p.id
+            ? 'border-sky-500/70 ring-1 ring-sky-500/30'
+            : 'border-slate-800'}"
+        >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 class="font-semibold text-slate-100">{p.name}</h3>
@@ -128,6 +208,12 @@
                   : 'bg-slate-800 text-slate-400'}"
               >
                 {p.enabled ? 'Enabled' : 'Disabled'}
+              </button>
+              <button
+                onclick={() => startEdit(p)}
+                class="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-sky-500 hover:text-sky-300"
+              >
+                {editingId === p.id ? 'Editing' : 'Edit'}
               </button>
               <button
                 onclick={() => runNow(p.id)}
@@ -155,12 +241,27 @@
     {/if}
   </section>
 
-  <!-- Create Program Form -->
+  <!-- Create / Edit Program Form -->
   <form
-    onsubmit={createProgram}
-    class="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-2"
+    onsubmit={saveProgram}
+    class="space-y-4 rounded-xl border bg-slate-900/70 p-5 lg:col-span-2 {editingId !== null
+      ? 'border-sky-500/60'
+      : 'border-slate-800'}"
   >
-    <h2 class="text-lg font-semibold">New Program</h2>
+    <div class="flex items-center justify-between gap-2">
+      <h2 class="text-lg font-semibold">
+        {editingId !== null ? 'Edit Program' : 'New Program'}
+      </h2>
+      {#if editingId !== null}
+        <button
+          type="button"
+          onclick={resetForm}
+          class="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-slate-700"
+        >
+          Cancel
+        </button>
+      {/if}
+    </div>
 
     {#if error}
       <div class="rounded-lg bg-rose-950/60 p-2.5 text-xs text-rose-200">{error}</div>
@@ -287,11 +388,24 @@
       </div>
     </div>
 
-    <button
-      type="submit"
-      class="w-full rounded-lg bg-emerald-500 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
-    >
-      Save Program
-    </button>
+    <div class="flex gap-2">
+      {#if editingId !== null}
+        <button
+          type="button"
+          onclick={resetForm}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-300 hover:bg-slate-700"
+        >
+          Cancel
+        </button>
+      {/if}
+      <button
+        type="submit"
+        class="flex-1 rounded-lg py-2 text-sm font-semibold text-slate-950 {editingId !== null
+          ? 'bg-sky-400 hover:bg-sky-300'
+          : 'bg-emerald-500 hover:bg-emerald-400'}"
+      >
+        {editingId !== null ? 'Update Program' : 'Save Program'}
+      </button>
+    </div>
   </form>
 </div>

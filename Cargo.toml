@@ -29,7 +29,10 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 mime_guess = "2"
+rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rppal = "0.22"
 rumqttc = { version = "0.25", default-features = false }

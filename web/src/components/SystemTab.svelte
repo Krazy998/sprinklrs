@@ -116,6 +116,17 @@
             {systemInfo.db_size_kb !== null ? `${systemInfo.db_size_kb} KB` : 'N/A'} · {systemInfo.db_path}
           </dd>
 
+          <dt class="text-slate-400">Web Server Protocol</dt>
+          <dd>
+            <span
+              class="rounded-full px-2 py-0.5 text-[11px] font-medium {systemInfo.tls_active
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-slate-800 text-slate-300'}"
+            >
+              {systemInfo.tls_active ? 'HTTPS (TLS)' : 'HTTP'}
+            </span>
+          </dd>
+
           <dt class="text-slate-400">Home Assistant MQTT</dt>
           <dd>
             <span
@@ -225,7 +236,9 @@
                   {s.enabled ? `GPIO ${s.bcm_gpio}` : 'Disabled'}
                 </span>
               </div>
-              <p class="mt-1 font-mono text-sky-300">{s.live_value}</p>
+              <p class="mt-1 font-mono {s.enabled ? 'text-sky-300' : 'text-slate-500'}">
+                {s.enabled ? s.live_value : 'Disabled'}
+              </p>
               <p class="mt-1 text-[11px] text-slate-500">{s.config}</p>
             </div>
           {/each}

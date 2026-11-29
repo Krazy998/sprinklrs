@@ -2,8 +2,10 @@
   import { apiFetch } from '../lib/api';
   import type {
     MqttSettings,
+    SensorSettings,
     SystemInfoResponse,
     SystemSettings,
+    TlsSettings,
     WeatherPolicy,
     ZoneConfig,
   } from '../lib/types';
@@ -97,6 +99,27 @@
     base_topic: 'sprinklrs',
     client_id: 'sprinklrs-pi',
   });
+  let draftSensors = $state<SensorSettings>({
+    rain_enabled: false,
+    rain_gpio_pin: 14,
+    rain_active_low: true,
+    rain_debounce_ms: 2000,
+    soil_enabled: false,
+    soil_gpio_pin: 15,
+    soil_active_low: true,
+    soil_debounce_ms: 5000,
+    flow_enabled: false,
+    flow_gpio_pin: 23,
+    flow_pulses_per_liter: 450,
+    leak_threshold_lpm: 0.5,
+    burst_threshold_lpm: 60,
+  });
+  let draftTls = $state<TlsSettings>({
+    enabled: false,
+    mode: 'self_signed',
+    custom_cert_pem: null,
+    custom_key_pem: null,
+  });
 
   $effect(() => {
     draftZones = structuredClone($state.snapshot(zones));
@@ -107,6 +130,17 @@
     draftWeather = structuredClone($state.snapshot(settings.weather));
     draftTimezone = settings.timezone ?? '';
     draftMqtt = structuredClone($state.snapshot(settings.mqtt));
+    draftSensors = structuredClone($state.snapshot(settings.sensors));
+    draftTls = structuredClone(
+      $state.snapshot(
+        settings.tls ?? {
+          enabled: false,
+          mode: 'self_signed',
+          custom_cert_pem: null,
+          custom_key_pem: null,
+        }
+      )
+    );
   });
 
   async function onUploadCaCert(e: Event) {
@@ -117,10 +151,32 @@
     input.value = '';
   }
 
+  async function onUploadTlsFile(kind: 'cert' | 'key', e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const content = await file.text();
+    if (kind === 'cert') {
+      draftTls.custom_cert_pem = content;
+    } else {
+      draftTls.custom_key_pem = content;
+    }
+    input.value = '';
+  }
+
   let showMqttPassword = $state(false);
   let zonesNotice = $state<string | null>(null);
   let weatherNotice = $state<string | null>(null);
   let mqttNotice = $state<string | null>(null);
+  let sensorsNotice = $state<string | null>(null);
+  let tlsNotice = $state<string | null>(null);
+  let tlsSwitchUrl = $state<string | null>(null);
+  let currentPassword = $state('');
+  let newPassword = $state('');
+  let confirmPassword = $state('');
+  let passwordBusy = $state(false);
+  let passwordNotice = $state<string | null>(null);
+  let passwordError = $state<string | null>(null);
   let errorNotice = $state<string | null>(null);
 
   async function saveBoards(numBoards: number) {
@@ -198,6 +254,93 @@
       onRefresh();
     } catch (e) {
       errorNotice = e instanceof Error ? e.message : 'Failed to save MQTT settings';
+    }
+  }
+
+  async function saveSensorSettings() {
+    errorNotice = null;
+    sensorsNotice = null;
+    try {
+      await apiFetch('/api/settings/sensors', {
+        method: 'PUT',
+        body: JSON.stringify(draftSensors),
+      });
+      sensorsNotice = 'Saved sensor settings & reloaded GPIO driver live';
+      onRefresh();
+    } catch (e) {
+      errorNotice = e instanceof Error ? e.message : 'Failed to save sensor settings';
+    }
+  }
+
+  interface TlsSaveResponse {
+    settings: SystemSettings;
+    tls_active: boolean;
+    restart_required: boolean;
+    auto_restarting: boolean;
+  }
+
+  async function saveTlsSettings() {
+    errorNotice = null;
+    tlsNotice = null;
+    tlsSwitchUrl = null;
+    try {
+      const payload: TlsSettings = {
+        ...draftTls,
+        custom_cert_pem: draftTls.custom_cert_pem?.trim() ? draftTls.custom_cert_pem.trim() : null,
+        custom_key_pem: draftTls.custom_key_pem?.trim() ? draftTls.custom_key_pem.trim() : null,
+      };
+      const resp = await apiFetch<TlsSaveResponse>('/api/settings/tls', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      const targetProto = resp.settings.tls.enabled ? 'https:' : 'http:';
+      if (resp.restart_required) {
+        if (typeof window !== 'undefined' && window.location.protocol !== targetProto) {
+          tlsSwitchUrl = `${targetProto}//${window.location.host}${window.location.pathname}`;
+        }
+        tlsNotice = resp.auto_restarting
+          ? `Saved HTTPS settings. Service is restarting under systemd — switch to ${targetProto.replace(':', '').toUpperCase()} in a few seconds.`
+          : `Saved HTTPS settings. Restart the sprinklrs service to switch to ${targetProto.replace(':', '').toUpperCase()}.`;
+      } else {
+        tlsNotice = 'Saved HTTPS settings';
+      }
+      onRefresh();
+    } catch (e) {
+      errorNotice = e instanceof Error ? e.message : 'Failed to save HTTPS settings';
+    }
+  }
+
+  async function submitPasswordChange(e: SubmitEvent) {
+    e.preventDefault();
+    passwordError = null;
+    passwordNotice = null;
+
+    if (newPassword.length < 8) {
+      passwordError = 'New password must be at least 8 characters';
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      passwordError = 'New password and confirmation do not match';
+      return;
+    }
+
+    passwordBusy = true;
+    try {
+      await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      currentPassword = '';
+      newPassword = '';
+      confirmPassword = '';
+      passwordNotice = 'Admin password updated — all other sessions have been signed out';
+    } catch (err) {
+      passwordError = err instanceof Error ? err.message : 'Failed to update password';
+    } finally {
+      passwordBusy = false;
     }
   }
 </script>
@@ -627,5 +770,452 @@
         </button>
       </div>
     </div>
+  </section>
+
+  <!-- GPIO Sensors & Pulse Flow Meter Card -->
+  <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 class="text-base font-semibold">GPIO Sensors & Pulse Flow Meter</h2>
+        <p class="text-xs text-slate-400">
+          Enable or disable physical rain, soil moisture, and Hall-effect pulse flow sensors. Changes hot-reload immediately and show as Disabled on the Dashboard when turned off.
+        </p>
+      </div>
+      {#if sensorsNotice}
+        <span class="rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300">
+          {sensorsNotice}
+        </span>
+      {/if}
+    </div>
+
+    <div class="grid gap-4 md:grid-cols-3">
+      <!-- Rain Sensor -->
+      <div class="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+        <div class="flex items-center justify-between">
+          <label class="flex items-center gap-2 font-semibold text-slate-100">
+            <input type="checkbox" bind:checked={draftSensors.rain_enabled} />
+            <span>Rain Sensor</span>
+            <HelpTip text="Physical rain switch wired to a Raspberry Pi GPIO pin. When enabled and wet, scheduled watering is automatically paused/skipped for zones that do not ignore the rain sensor." />
+          </label>
+          <span
+            class="rounded-full px-2 py-0.5 text-[10px] font-medium {draftSensors.rain_enabled
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-slate-800 text-slate-400'}"
+          >
+            {draftSensors.rain_enabled ? 'Enabled' : 'Disabled'}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 {draftSensors.rain_enabled ? '' : 'opacity-50'}">
+          <label>
+            <span class="text-slate-400">BCM GPIO Pin</span>
+            <input
+              type="number"
+              min={0}
+              max={27}
+              bind:value={draftSensors.rain_gpio_pin}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Debounce (ms)
+              <HelpTip text="How long the rain contact must remain triggered before switching state, filtering out electrical noise or splashes." />
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={60000}
+              step={100}
+              bind:value={draftSensors.rain_debounce_ms}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label class="col-span-2 flex items-center gap-2 text-slate-300">
+            <input type="checkbox" bind:checked={draftSensors.rain_active_low} />
+            <span>Active-LOW contact (closed to GND = raining)</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Soil Moisture Sensor -->
+      <div class="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+        <div class="flex items-center justify-between">
+          <label class="flex items-center gap-2 font-semibold text-slate-100">
+            <input type="checkbox" bind:checked={draftSensors.soil_enabled} />
+            <span>Soil Moisture Sensor</span>
+            <HelpTip text="Digital soil moisture threshold input. When enabled and reporting wet soil, scheduled watering is inhibited until the soil dries out." />
+          </label>
+          <span
+            class="rounded-full px-2 py-0.5 text-[10px] font-medium {draftSensors.soil_enabled
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-slate-800 text-slate-400'}"
+          >
+            {draftSensors.soil_enabled ? 'Enabled' : 'Disabled'}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 {draftSensors.soil_enabled ? '' : 'opacity-50'}">
+          <label>
+            <span class="text-slate-400">BCM GPIO Pin</span>
+            <input
+              type="number"
+              min={0}
+              max={27}
+              bind:value={draftSensors.soil_gpio_pin}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Debounce (ms)
+              <HelpTip text="Sustained time required before the soil moisture state changes." />
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={60000}
+              step={100}
+              bind:value={draftSensors.soil_debounce_ms}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label class="col-span-2 flex items-center gap-2 text-slate-300">
+            <input type="checkbox" bind:checked={draftSensors.soil_active_low} />
+            <span>Active-LOW contact (closed to GND = wet)</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Pulse Flow Meter -->
+      <div class="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-4">
+        <div class="flex items-center justify-between">
+          <label class="flex items-center gap-2 font-semibold text-slate-100">
+            <input type="checkbox" bind:checked={draftSensors.flow_enabled} />
+            <span>Pulse Flow Meter</span>
+            <HelpTip text="Interrupt-driven Hall-effect or reed-switch water flow meter. Measures live L/min, totals water per zone run, and guards against idle leaks and pipe bursts." />
+          </label>
+          <span
+            class="rounded-full px-2 py-0.5 text-[10px] font-medium {draftSensors.flow_enabled
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-slate-800 text-slate-400'}"
+          >
+            {draftSensors.flow_enabled ? 'Enabled' : 'Disabled'}
+          </span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2.5 {draftSensors.flow_enabled ? '' : 'opacity-50'}">
+          <label>
+            <span class="text-slate-400">BCM GPIO Pin</span>
+            <input
+              type="number"
+              min={0}
+              max={27}
+              bind:value={draftSensors.flow_gpio_pin}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Pulses / Liter
+              <HelpTip text="Calibration constant for your flow meter (K-factor × 60). Common values: YF-S201 ≈ 450 pulses/L, YF-B10 ≈ 396 pulses/L, 1-inch Hunter HC ≈ 100 pulses/L. Check your flow meter datasheet." />
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={100000}
+              step="0.5"
+              bind:value={draftSensors.flow_pulses_per_liter}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Leak Alarm (L/min)
+              <HelpTip text="Triggers a leak alarm if flow meets or exceeds this rate while all valves are closed." />
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step="0.1"
+              bind:value={draftSensors.leak_threshold_lpm}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Burst Cutoff (L/min)
+              <HelpTip text="Immediately shuts off all valves if flow during an active run meets or exceeds this threshold (burst pipe / broken sprinkler head)." />
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={500}
+              step="1"
+              bind:value={draftSensors.burst_threshold_lpm}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="mt-4 flex justify-end border-t border-slate-800/80 pt-4">
+      <button
+        onclick={saveSensorSettings}
+        class="rounded-lg bg-cyan-500 px-4 py-2 font-semibold text-slate-950 hover:bg-cyan-400"
+      >
+        Save Sensor Settings
+      </button>
+    </div>
+  </section>
+
+  <!-- HTTPS / TLS Web Server & Admin Password Security -->
+  <section class="grid gap-6 lg:grid-cols-2">
+    <!-- HTTPS / TLS Web Server -->
+    <div class="flex flex-col justify-between space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+      <div class="space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-base font-semibold">HTTPS / TLS Web Server</h2>
+          <span
+            class="rounded-full px-2.5 py-0.5 text-[11px] font-medium {systemInfo?.tls_active
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-slate-800 text-slate-400'}"
+          >
+            {systemInfo?.tls_active ? 'HTTPS Active' : 'HTTP Active'}
+          </span>
+        </div>
+
+        {#if tlsNotice}
+          <div class="space-y-1.5 rounded border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-[11px] text-emerald-200">
+            <p>{tlsNotice}</p>
+            {#if tlsSwitchUrl}
+              <a
+                href={tlsSwitchUrl}
+                class="inline-block font-semibold text-emerald-300 underline hover:text-emerald-200"
+              >
+                Open {tlsSwitchUrl} →
+              </a>
+            {/if}
+          </div>
+        {/if}
+
+        <label class="flex items-center gap-2">
+          <input type="checkbox" bind:checked={draftTls.enabled} />
+          <span class="font-medium text-slate-100">Enable HTTPS (TLS) for Web UI & API</span>
+          <HelpTip text="Encrypts all browser logins, session cookies, REST calls, and WebSockets (wss://) with pure-Rust rustls on the existing listen port. Defaults to an auto-generated self-signed certificate, or supply your own PEM certificate and private key." />
+        </label>
+
+        {#if draftTls.enabled}
+          <div class="space-y-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3.5">
+            <div class="space-y-1.5">
+              <span class="text-slate-400">Certificate Mode</span>
+              <div class="grid grid-cols-2 gap-2">
+                <label
+                  class="flex cursor-pointer items-center gap-2 rounded-lg border p-2.5 {draftTls.mode === 'self_signed'
+                    ? 'border-emerald-500/60 bg-emerald-500/10 text-emerald-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400'}"
+                >
+                  <input type="radio" name="tls_mode" value="self_signed" bind:group={draftTls.mode} />
+                  <span>Self-Signed (Default)</span>
+                </label>
+                <label
+                  class="flex cursor-pointer items-center gap-2 rounded-lg border p-2.5 {draftTls.mode === 'custom'
+                    ? 'border-sky-500/60 bg-sky-500/10 text-sky-200'
+                    : 'border-slate-800 bg-slate-900 text-slate-400'}"
+                >
+                  <input type="radio" name="tls_mode" value="custom" bind:group={draftTls.mode} />
+                  <span>Custom Certificate (PEM)</span>
+                </label>
+              </div>
+            </div>
+
+            {#if draftTls.mode === 'self_signed'}
+              <div class="space-y-2 text-[11px] text-slate-300">
+                <p>
+                  Automatically generates and persists a local ECDSA P-256 certificate in <code class="text-slate-200">{'{data_dir}/tls/'}</code> with SANs for your Pi's hostname, <code class="text-slate-200">.local</code>, and <code class="text-slate-200">localhost</code>.
+                </p>
+                <a
+                  href="/api/settings/tls/cert"
+                  download="sprinklrs.crt"
+                  class="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-slate-700"
+                >
+                  Download Self-Signed Certificate (.crt)
+                </a>
+              </div>
+            {:else}
+              <div class="space-y-3">
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-slate-400">
+                      Certificate / Fullchain PEM
+                      <HelpTip text="Paste or load your X.509 certificate chain in PEM format (e.g. fullchain.pem from Let's Encrypt or your internal CA). Validated before saving." />
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <label class="cursor-pointer rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-slate-700">
+                        Load .crt / .pem
+                        <input
+                          type="file"
+                          accept=".pem,.crt,.cer,text/plain"
+                          onchange={(e) => onUploadTlsFile('cert', e)}
+                          class="hidden"
+                        />
+                      </label>
+                      {#if draftTls.custom_cert_pem}
+                        <button
+                          type="button"
+                          onclick={() => (draftTls.custom_cert_pem = null)}
+                          class="text-[11px] text-rose-400 hover:underline"
+                        >
+                          Clear
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={draftTls.custom_cert_pem ?? ''}
+                    oninput={(e) => {
+                      draftTls.custom_cert_pem = (e.currentTarget as HTMLTextAreaElement).value;
+                    }}
+                    placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                    class="w-full rounded border border-slate-700 bg-slate-900 p-2 font-mono text-[11px]"
+                  ></textarea>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-slate-400">
+                      Private Key PEM
+                      <HelpTip text="Matching unencrypted PKCS#8, RSA, or EC private key in PEM format (e.g. privkey.pem). Stored in SQLite and validated against your certificate before saving." />
+                    </span>
+                    <div class="flex items-center gap-2">
+                      <label class="cursor-pointer rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-slate-700">
+                        Load .key / .pem
+                        <input
+                          type="file"
+                          accept=".key,.pem,text/plain"
+                          onchange={(e) => onUploadTlsFile('key', e)}
+                          class="hidden"
+                        />
+                      </label>
+                      {#if draftTls.custom_key_pem}
+                        <button
+                          type="button"
+                          onclick={() => (draftTls.custom_key_pem = null)}
+                          class="text-[11px] text-rose-400 hover:underline"
+                        >
+                          Clear
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={draftTls.custom_key_pem ?? ''}
+                    oninput={(e) => {
+                      draftTls.custom_key_pem = (e.currentTarget as HTMLTextAreaElement).value;
+                    }}
+                    placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                    class="w-full rounded border border-slate-700 bg-slate-900 p-2 font-mono text-[11px]"
+                  ></textarea>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <p class="text-[11px] text-slate-500">
+          Toggling HTTP ↔ HTTPS restarts the web server on the same port. When running under systemd on Raspberry Pi, the service restarts automatically once valves are idle.
+        </p>
+      </div>
+
+      <div class="flex justify-end border-t border-slate-800/80 pt-4">
+        <button
+          onclick={saveTlsSettings}
+          class="rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400"
+        >
+          Save HTTPS Settings
+        </button>
+      </div>
+    </div>
+
+    <!-- Admin Password & Security -->
+    <form
+      onsubmit={submitPasswordChange}
+      class="flex flex-col justify-between space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs"
+    >
+      <div class="space-y-3">
+        <div>
+          <h2 class="text-base font-semibold">Admin Password & Recovery</h2>
+          <p class="text-xs text-slate-400">
+            Update the administrator password (Argon2id hashed). Changing your password automatically signs out all other active sessions.
+          </p>
+        </div>
+
+        {#if passwordNotice}
+          <div class="rounded border border-emerald-500/30 bg-emerald-500/15 px-3 py-2 text-[11px] text-emerald-200">
+            {passwordNotice}
+          </div>
+        {/if}
+
+        {#if passwordError}
+          <div class="rounded border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-[11px] text-rose-200">
+            {passwordError}
+          </div>
+        {/if}
+
+        <div class="space-y-2.5">
+          <label class="block">
+            <span class="text-slate-400">Current Password</span>
+            <input
+              type="password"
+              autocomplete="current-password"
+              required
+              bind:value={currentPassword}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs"
+            />
+          </label>
+          <label class="block">
+            <span class="text-slate-400">New Password (minimum 8 characters)</span>
+            <input
+              type="password"
+              autocomplete="new-password"
+              required
+              minlength={8}
+              bind:value={newPassword}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs"
+            />
+          </label>
+          <label class="block">
+            <span class="text-slate-400">Confirm New Password</span>
+            <input
+              type="password"
+              autocomplete="new-password"
+              required
+              minlength={8}
+              bind:value={confirmPassword}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs"
+            />
+          </label>
+        </div>
+
+        <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-400">
+          <p class="font-semibold text-slate-300">Locked out? Reset from Raspberry Pi SSH:</p>
+          <pre class="mt-1.5 overflow-x-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-300">sudo systemctl stop sprinklrs &amp;&amp; sudo -u sprinkler /opt/sprinklrs/sprinklrs --data-dir /var/lib/sprinklrs --reset-admin &amp;&amp; sudo systemctl start sprinklrs</pre>
+        </div>
+      </div>
+
+      <div class="flex justify-end border-t border-slate-800/80 pt-4">
+        <button
+          type="submit"
+          disabled={passwordBusy}
+          class="rounded-lg bg-amber-400 px-4 py-2 font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+        >
+          {passwordBusy ? 'Updating...' : 'Update Password'}
+        </button>
+      </div>
+    </form>
   </section>
 </div>

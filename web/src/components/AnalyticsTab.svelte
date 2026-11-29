@@ -10,19 +10,60 @@
 
   let { analytics, days, onChangeDays }: Props = $props();
 
+  let selectedZoneId = $state<string>('all');
+
   let maxDailyMins = $derived(
     Math.max(1, ...(analytics?.daily.map((d) => d.total_duration_secs / 60) ?? [1]))
   );
   let maxZoneSecs = $derived(
     Math.max(1, ...(analytics?.by_zone.map((z) => z.total_duration_secs) ?? [1]))
   );
+  let zoneFilterOptions = $derived.by(() => {
+    const map = new Map<number, string>();
+    for (const z of analytics?.by_zone ?? []) {
+      map.set(z.zone_id, z.zone_name || `Zone ${z.zone_id}`);
+    }
+    for (const r of analytics?.recent_runs ?? []) {
+      if (!map.has(r.zone_id)) {
+        map.set(r.zone_id, r.zone_name || `Zone ${r.zone_id}`);
+      }
+    }
+    return [...map.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([id, name]) => ({ id, name }));
+  });
+  let filteredRuns = $derived.by(() => {
+    const runs = analytics?.recent_runs ?? [];
+    if (selectedZoneId === 'all') return runs;
+    const zid = Number(selectedZoneId);
+    return runs.filter((r) => r.zone_id === zid);
+  });
+
+  function formatSourceBadge(source: string): { label: string; cls: string } {
+    if (source === 'manual') {
+      return { label: 'Manual', cls: 'bg-sky-500/20 text-sky-300' };
+    }
+    if (source.startsWith('manual:')) {
+      return {
+        label: `Manual · ${source.slice('manual:'.length)}`,
+        cls: 'bg-indigo-500/20 text-indigo-300',
+      };
+    }
+    if (source.startsWith('program:')) {
+      return {
+        label: source.slice('program:'.length),
+        cls: 'bg-emerald-500/20 text-emerald-300',
+      };
+    }
+    return { label: source, cls: 'bg-slate-800 text-slate-300' };
+  }
 </script>
 
 <div class="space-y-6">
   <div class="flex items-center justify-between">
     <h2 class="text-lg font-semibold">Water & Runtime Analytics</h2>
     <div class="flex gap-1.5">
-      {#each [7, 14, 30] as d}
+      {#each [7, 14, 30, 90] as d}
         <button
           onclick={() => onChangeDays(d)}
           class="rounded-md px-2.5 py-1 text-xs font-medium {days === d
@@ -109,6 +150,74 @@
               </div>
             </div>
           {/each}
+        </div>
+      {/if}
+    </section>
+
+    <!-- Zone Run History Table -->
+    <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+      <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-semibold text-slate-200">Zone Run Time History</h3>
+          <p class="text-xs text-slate-400">
+            Showing {filteredRuns.length} recorded run{filteredRuns.length === 1 ? '' : 's'} in the last {analytics.days} days
+          </p>
+        </div>
+        <label class="flex items-center gap-2 text-xs">
+          <span class="text-slate-400">Zone:</span>
+          <select
+            bind:value={selectedZoneId}
+            class="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          >
+            <option value="all">All Zones</option>
+            {#each zoneFilterOptions as z}
+              <option value={String(z.id)}>Z{z.id} · {z.name}</option>
+            {/each}
+          </select>
+        </label>
+      </div>
+
+      {#if filteredRuns.length === 0}
+        <p class="py-6 text-center text-xs text-slate-500">
+          No zone runs recorded for this selection yet.
+        </p>
+      {:else}
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-xs">
+            <thead class="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th class="py-2 pr-3">Started</th>
+                <th class="py-2 pr-3">Zone</th>
+                <th class="py-2 pr-3">Duration</th>
+                <th class="py-2 pr-3">Water</th>
+                <th class="py-2">Source</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/70">
+              {#each filteredRuns as r (r.id)}
+                {@const src = formatSourceBadge(r.source)}
+                <tr class="hover:bg-slate-800/30">
+                  <td class="whitespace-nowrap py-2.5 pr-3 font-mono text-slate-300">
+                    {new Date(r.started_at).toLocaleString()}
+                  </td>
+                  <td class="py-2.5 pr-3 font-medium text-slate-100">
+                    <span class="font-mono text-emerald-300">Z{r.zone_id}</span> · {r.zone_name || `Zone ${r.zone_id}`}
+                  </td>
+                  <td class="whitespace-nowrap py-2.5 pr-3 font-mono font-semibold text-slate-100">
+                    {formatDuration(r.duration_secs)}
+                  </td>
+                  <td class="whitespace-nowrap py-2.5 pr-3 font-mono text-sky-300">
+                    {r.flow_liters > 0 ? `${r.flow_liters.toFixed(1)} L` : '—'}
+                  </td>
+                  <td class="py-2.5">
+                    <span class="rounded-full px-2 py-0.5 text-[11px] font-medium {src.cls}">
+                      {src.label}
+                    </span>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
         </div>
       {/if}
     </section>

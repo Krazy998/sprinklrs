@@ -212,6 +212,30 @@ impl Default for SensorSettings {
     }
 }
 
+/// TLS / HTTPS certificate mode for the embedded web server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    #[default]
+    SelfSigned,
+    Custom,
+}
+
+/// HTTPS / TLS web server settings stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TlsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: TlsMode,
+    /// Optional custom PEM-encoded certificate (or fullchain) when `mode == TlsMode::Custom`.
+    #[serde(default)]
+    pub custom_cert_pem: Option<String>,
+    /// Optional custom PEM-encoded private key (PKCS#8, RSA, or EC) when `mode == TlsMode::Custom`.
+    #[serde(default)]
+    pub custom_key_pem: Option<String>,
+}
+
 /// Global controller settings stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
@@ -231,6 +255,8 @@ pub struct SystemSettings {
     pub weather: WeatherPolicy,
     pub mqtt: MqttSettings,
     pub sensors: SensorSettings,
+    #[serde(default)]
+    pub tls: TlsSettings,
 }
 
 impl SystemSettings {
@@ -279,6 +305,7 @@ impl Default for SystemSettings {
             weather: WeatherPolicy::default(),
             mqtt: MqttSettings::default(),
             sensors: SensorSettings::default(),
+            tls: TlsSettings::default(),
         }
     }
 }
@@ -360,8 +387,14 @@ pub struct ControllerSnapshot {
     pub queue: Vec<QueueItemSnapshot>,
     pub weather_scale_pct: u16,
     pub weather_decision: WeatherDecision,
+    #[serde(default)]
+    pub rain_sensor_enabled: bool,
     pub rain_sensor_active: bool,
+    #[serde(default)]
+    pub soil_sensor_enabled: bool,
     pub soil_wet: bool,
+    #[serde(default)]
+    pub flow_sensor_enabled: bool,
     pub flow_rate_lpm: f64,
     pub leak_alarm: bool,
     pub last_safety_trip: Option<String>,
