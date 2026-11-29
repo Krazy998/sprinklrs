@@ -13,6 +13,7 @@
 
   let draftZones = $derived<ZoneConfig[]>(structuredClone($state.snapshot(zones)));
   let draftWeather = $derived(structuredClone($state.snapshot(settings.weather)));
+  let draftUseSystemTz = $derived(settings.use_system_timezone);
   let draftTimezoneOffset = $derived(settings.timezone_offset_mins);
   let draftMqtt = $derived<MqttSettings>(structuredClone($state.snapshot(settings.mqtt)));
 
@@ -44,6 +45,7 @@
       await apiFetch('/api/settings/weather', {
         method: 'PUT',
         body: JSON.stringify({
+          use_system_timezone: draftUseSystemTz,
           timezone_offset_mins: draftTimezoneOffset,
           weather: draftWeather,
         }),
@@ -248,10 +250,22 @@
             <span class="text-slate-400">Heatwave Boost (%)</span>
             <input type="number" step="5" bind:value={draftWeather.heatwave_boost_pct} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
-          <label class="col-span-2">
-            <span class="text-slate-400">Controller UTC Offset (minutes, e.g. 600 = UTC+10:00)</span>
-            <input type="number" step="30" bind:value={draftTimezoneOffset} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
-          </label>
+          <div class="col-span-2 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+            <label class="flex items-center gap-2 font-medium text-slate-200">
+              <input type="checkbox" bind:checked={draftUseSystemTz} />
+              Use Host System Timezone (automatic DST)
+            </label>
+            {#if draftUseSystemTz}
+              <p class="text-[11px] text-slate-400">
+                Active: <span class="font-mono text-emerald-300">{systemInfo?.datetime.timezone_label ?? 'System Auto'}</span>
+              </p>
+            {:else}
+              <label class="block">
+                <span class="text-slate-400">Manual UTC Offset (minutes, e.g. 600 = UTC+10:00)</span>
+                <input type="number" step="30" bind:value={draftTimezoneOffset} class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5" />
+              </label>
+            {/if}
+          </div>
         </div>
       </div>
 

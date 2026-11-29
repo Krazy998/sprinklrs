@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::weather::{WeatherDecision, WeatherPolicy};
@@ -210,7 +210,10 @@ impl Default for SensorSettings {
 /// Global controller settings stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
-    /// Local UTC offset in minutes (e.g., +600 for AEST, -300 for EST).
+    /// When true (default), dynamically tracks the host OS timezone (including DST).
+    #[serde(default = "default_true")]
+    pub use_system_timezone: bool,
+    /// Manual UTC offset in minutes used only when `use_system_timezone` is false.
     pub timezone_offset_mins: i32,
     pub default_quick_run_mins: u16,
     pub weather: WeatherPolicy,
@@ -218,9 +221,21 @@ pub struct SystemSettings {
     pub sensors: SensorSettings,
 }
 
+impl SystemSettings {
+    /// Returns the active UTC offset in minutes, tracking OS local time + DST when automatic.
+    pub fn effective_tz_offset_mins(&self) -> i32 {
+        if self.use_system_timezone {
+            Local::now().offset().local_minus_utc() / 60
+        } else {
+            self.timezone_offset_mins
+        }
+    }
+}
+
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
+            use_system_timezone: true,
             timezone_offset_mins: 0,
             default_quick_run_mins: 10,
             weather: WeatherPolicy::default(),
