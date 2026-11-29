@@ -135,6 +135,31 @@ impl Store {
             );
             "#,
         )?;
+
+        // Idempotent column migrations for databases created by earlier versions.
+        self.ensure_column("zones", "ignore_weather", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("zones", "ignore_rain_sensor", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("run_log", "zone_name", "TEXT NOT NULL DEFAULT ''")?;
+        Ok(())
+    }
+
+    fn ensure_column(
+        &self,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -664,5 +689,39 @@ mod tests {
         assert_eq!(summary.total_runs, 1);
         assert_eq!(summary.total_duration_secs, 300);
         assert!((summary.total_liters - 42.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn migrates_legacy_schema_without_new_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE zones (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                role TEXT NOT NULL DEFAULT 'standard',
+                group_id INTEGER NOT NULL DEFAULT 0,
+                max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
+                master_on_offset_secs INTEGER NOT NULL DEFAULT 0,
+                master_off_offset_secs INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE run_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                zone_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                duration_secs INTEGER NOT NULL,
+                flow_liters REAL,
+                source TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+
+        let store = Store { conn };
+        store.migrate().expect("migration must succeed on legacy schema");
+        let zones = store.ensure_default_zones(8).expect("seed zones after migration");
+        assert_eq!(zones.len(), 8);
     }
 }
