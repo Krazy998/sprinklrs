@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use sprinklrs_core::model::{ControllerSnapshot, ZoneId};
@@ -94,7 +94,7 @@ impl AppState {
 
     /// Checks whether a verified staged update is waiting for valves to become idle,
     /// and if all valves are idle, performs the atomic binary swap so systemd can restart cleanly.
-    pub async fn try_apply_deferred_update(&self) {
+    pub async fn try_apply_deferred_update(self: &Arc<Self>) {
         let active_count = self
             .driver
             .lock()
@@ -123,6 +123,25 @@ impl AppState {
                     "atomic binary swap completed while valves idle; ready for restart"
                 );
                 *self.update_state.write().await = UpdateState::ReadyToRestart { version };
+
+                // When supervised by systemd (`Type=notify`, `Restart=on-failure`), exit cleanly
+                // after flushing the HTTP response so systemd brings up the new binary automatically.
+                if std::env::var_os("NOTIFY_SOCKET").is_some() {
+                    let st = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        let idle = st
+                            .driver
+                            .lock()
+                            .map(|d| d.active_zones().is_empty())
+                            .unwrap_or(false);
+                        if idle {
+                            info!("restarting under systemd to launch updated binary");
+                            st.emergency_all_off();
+                            std::process::exit(75);
+                        }
+                    });
+                }
             }
             Err(err) => {
                 error!(%err, "atomic binary swap failed");

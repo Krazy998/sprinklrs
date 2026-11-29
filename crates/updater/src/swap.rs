@@ -11,9 +11,24 @@ pub enum SwapError {
     Io(#[from] std::io::Error),
 }
 
+/// Ensures executable permissions (`0o755`) on Unix binaries.
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
 /// Performs an atomic binary replacement with backup preservation for rollback.
 ///
 /// Refuses to swap if any irrigation valve is currently energized.
+/// Handles cross-mount / bind-mount boundaries (e.g. systemd `ReadWritePaths` where
+/// `/var/lib/sprinklrs` and `/opt/sprinklrs` are distinct mount points) by copying to a
+/// sibling file beside `current_bin` before executing the final atomic `fs::rename`.
 pub fn atomic_swap_binary(
     current_bin: &Path,
     staged_bin: &Path,
@@ -28,11 +43,29 @@ pub fn atomic_swap_binary(
     let backup_bin = current_bin.with_extension("prev");
     if current_bin.exists() {
         fs::copy(current_bin, &backup_bin)?;
+        let _ = set_executable(&backup_bin);
     }
 
-    // Rename within the same filesystem is atomic on POSIX/Linux.
-    fs::rename(staged_bin, current_bin)?;
-    Ok(backup_bin)
+    // Try direct atomic rename first; if EXDEV (cross-device / systemd bind-mount boundary),
+    // copy into a sibling file in `current_bin`'s directory and atomically rename from there.
+    match fs::rename(staged_bin, current_bin) {
+        Ok(()) => {
+            set_executable(current_bin)?;
+            Ok(backup_bin)
+        }
+        Err(err) if err.raw_os_error() == Some(18) => {
+            let sibling_tmp = current_bin.with_extension("new");
+            fs::copy(staged_bin, &sibling_tmp)?;
+            set_executable(&sibling_tmp)?;
+            if let Ok(f) = fs::File::open(&sibling_tmp) {
+                let _ = f.sync_all();
+            }
+            fs::rename(&sibling_tmp, current_bin)?;
+            let _ = fs::remove_file(staged_bin);
+            Ok(backup_bin)
+        }
+        Err(err) => Err(SwapError::Io(err)),
+    }
 }
 
 /// Atomically restores the `.prev` backup binary if valves are idle.
@@ -47,6 +80,7 @@ pub fn rollback_binary(current_bin: &Path, active_valve_count: usize) -> Result<
         return Err(SwapError::BackupNotFound(backup_bin));
     }
     fs::rename(&backup_bin, current_bin)?;
+    set_executable(current_bin)?;
     Ok(())
 }
 

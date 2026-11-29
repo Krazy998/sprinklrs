@@ -1002,7 +1002,12 @@ pub async fn perform_update_install(state: &Arc<AppState>) -> UpdateState {
     };
 
     let cfg = state.updater_config();
-    let staging_dir = state.data_dir.join("updates");
+    // Prefer staging beside the running binary (same mount point for atomic rename under systemd);
+    // fall back to `data_dir/updates` if the executable parent cannot be resolved.
+    let staging_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| state.data_dir.join("updates"));
 
     match download_and_verify_release(&cfg, &rel, RELEASE_PUBLIC_KEY_HEX, &staging_dir).await {
         Ok(staged_path) => {
