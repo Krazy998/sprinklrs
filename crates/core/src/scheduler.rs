@@ -298,6 +298,15 @@ impl IrrigationEngine {
         dt_secs: u32,
     ) -> TickOutcome {
         let mut outcome = TickOutcome::default();
+        let sensors = SensorInputs {
+            rain_detected: self.settings.sensors.rain_enabled && sensors.rain_detected,
+            soil_wet: self.settings.sensors.soil_enabled && sensors.soil_wet,
+            flow_rate_lpm: if self.settings.sensors.flow_enabled {
+                sensors.flow_rate_lpm
+            } else {
+                0.0
+            },
+        };
         self.last_weather_decision = weather;
         self.last_sensors = sensors;
 
@@ -594,6 +603,10 @@ impl IrrigationEngine {
             })
             .collect();
 
+        let rain_enabled = self.settings.sensors.rain_enabled;
+        let soil_enabled = self.settings.sensors.soil_enabled;
+        let flow_enabled = self.settings.sensors.flow_enabled;
+
         ControllerSnapshot {
             timestamp: now_utc,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -604,9 +617,16 @@ impl IrrigationEngine {
             queue,
             weather_scale_pct: self.last_weather_decision.scale_pct(),
             weather_decision: self.last_weather_decision,
-            rain_sensor_active: self.last_sensors.rain_detected,
-            soil_wet: self.last_sensors.soil_wet,
-            flow_rate_lpm: self.last_sensors.flow_rate_lpm,
+            rain_sensor_enabled: rain_enabled,
+            rain_sensor_active: rain_enabled && self.last_sensors.rain_detected,
+            soil_sensor_enabled: soil_enabled,
+            soil_wet: soil_enabled && self.last_sensors.soil_wet,
+            flow_sensor_enabled: flow_enabled,
+            flow_rate_lpm: if flow_enabled {
+                self.last_sensors.flow_rate_lpm
+            } else {
+                0.0
+            },
             leak_alarm: self.leak_alarm,
             last_safety_trip: self.last_safety_trip.clone(),
         }

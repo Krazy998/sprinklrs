@@ -105,6 +105,8 @@
     activeTab = id;
     if (id === 'system') {
       refreshSystemInfo();
+    } else if (id === 'analytics') {
+      changeAnalyticsDays(analyticsDays);
     }
   }
 

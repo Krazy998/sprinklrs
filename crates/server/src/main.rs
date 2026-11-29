@@ -4,6 +4,7 @@ mod auth;
 mod mqtt;
 mod state;
 mod system;
+mod tls;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -55,6 +56,10 @@ struct Cli {
     /// Optional fine-grained read-only GitHub PAT for private repo release updates.
     #[arg(long, env = "SPRINKLRS_GITHUB_TOKEN")]
     github_token: Option<String>,
+
+    /// Reset all administrator accounts and active sessions so the web UI returns to first-run setup, then exit.
+    #[arg(long, default_value_t = false)]
+    reset_admin: bool,
 }
 
 fn build_driver(dry_run: bool, config: HardwareConfig) -> anyhow::Result<Box<dyn ValveDriver>> {
@@ -238,6 +243,19 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(&db_path)
         .with_context(|| format!("failed to open SQLite database at {}", db_path.display()))?;
 
+    if cli.reset_admin {
+        let (users_removed, sessions_removed) = store
+            .reset_all_users_and_sessions()
+            .context("failed to reset administrator accounts")?;
+        info!(
+            db = %db_path.display(),
+            users_removed,
+            sessions_removed,
+            "administrator credentials reset; open the web UI to create a new admin account"
+        );
+        return Ok(());
+    }
+
     let mut settings = store.load_settings()?;
     if let Some(cli_boards) = cli.boards {
         settings.num_boards = cli_boards.clamp(1, 9);
@@ -252,6 +270,16 @@ async fn main() -> anyhow::Result<()> {
     let programs = store.list_programs()?;
     let cached_weather = store.load_weather_cache()?;
 
+    let tls_acceptor = if settings.tls.enabled {
+        Some(
+            tls::build_tls_acceptor(&settings.tls, &cli.data_dir)
+                .context("failed to initialize HTTPS TLS acceptor")?,
+        )
+    } else {
+        None
+    };
+    let tls_active = tls_acceptor.is_some();
+
     let driver = build_driver(cli.dry_run, hw_config.clone())?;
     let sensors = build_sensor_driver(cli.dry_run, &settings.sensors);
     let engine = IrrigationEngine::new(zones, programs, settings);
@@ -260,6 +288,7 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         dry_run: cli.dry_run,
+        tls_active,
         data_dir: cli.data_dir.clone(),
         hw_config: Mutex::new(hw_config),
         github_token: cli.github_token.clone(),
@@ -280,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         bind = %cli.bind,
+        scheme = if tls_active { "https" } else { "http" },
         dry_run = cli.dry_run,
         boards = num_boards,
         mqtt_prefix = mqtt::DEFAULT_DISCOVERY_PREFIX,
@@ -301,10 +331,16 @@ async fn main() -> anyhow::Result<()> {
 
     sd_notify("READY=1");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server error")?;
+    if let Some(acceptor) = tls_acceptor {
+        tls::serve_https(listener, app, acceptor, shutdown_signal())
+            .await
+            .context("HTTPS server error")?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+            .context("HTTP server error")?;
+    }
 
     // Explicit fail-safe shutoff before process exit (in addition to `Drop` guard).
     warn!("shutdown signal received: de-energizing all valves");

@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 pub struct AppState {
     pub started_at: Instant,
     pub dry_run: bool,
+    pub tls_active: bool,
     pub data_dir: PathBuf,
     pub hw_config: Mutex<HardwareConfig>,
     pub github_token: Option<String>,
@@ -92,6 +93,34 @@ impl AppState {
         self.broadcast_snapshot();
     }
 
+    /// Schedules a clean delayed restart when running under systemd (`NOTIFY_SOCKET` present).
+    /// Returns `true` if an automatic restart was scheduled, `false` if running standalone.
+    pub fn schedule_systemd_restart(self: &Arc<Self>, reason: &'static str) -> bool {
+        if std::env::var_os("NOTIFY_SOCKET").is_none() {
+            return false;
+        }
+        let st = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let idle = st
+                .driver
+                .lock()
+                .map(|d| d.active_zones().is_empty())
+                .unwrap_or(false);
+            if idle {
+                info!(reason, "restarting under systemd");
+                st.emergency_all_off();
+                std::process::exit(75);
+            } else {
+                warn!(
+                    reason,
+                    "deferred automatic systemd restart because valves are currently active"
+                );
+            }
+        });
+        true
+    }
+
     /// Checks whether a verified staged update is waiting for valves to become idle,
     /// and if all valves are idle, performs the atomic binary swap so systemd can restart cleanly.
     pub async fn try_apply_deferred_update(self: &Arc<Self>) {
@@ -126,22 +155,7 @@ impl AppState {
 
                 // When supervised by systemd (`Type=notify`, `Restart=on-failure`), exit cleanly
                 // after flushing the HTTP response so systemd brings up the new binary automatically.
-                if std::env::var_os("NOTIFY_SOCKET").is_some() {
-                    let st = Arc::clone(self);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
-                        let idle = st
-                            .driver
-                            .lock()
-                            .map(|d| d.active_zones().is_empty())
-                            .unwrap_or(false);
-                        if idle {
-                            info!("restarting under systemd to launch updated binary");
-                            st.emergency_all_off();
-                            std::process::exit(75);
-                        }
-                    });
-                }
+                let _ = self.schedule_systemd_restart("launch updated binary");
             }
             Err(err) => {
                 error!(%err, "atomic binary swap failed");

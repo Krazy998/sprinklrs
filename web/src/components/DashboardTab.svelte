@@ -76,10 +76,29 @@
     </div>
 
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-      <p class="text-xs uppercase tracking-wider text-slate-400">Live Flow Rate</p>
-      <p class="mt-1 text-2xl font-bold text-cyan-300">{snapshot.flow_rate_lpm.toFixed(1)} L/min</p>
+      <p class="text-xs uppercase tracking-wider text-slate-400">Live Flow & Sensors</p>
+      {#if snapshot.flow_sensor_enabled}
+        <p class="mt-1 text-2xl font-bold text-cyan-300">{snapshot.flow_rate_lpm.toFixed(1)} L/min</p>
+      {:else}
+        <p class="mt-1 text-2xl font-bold text-slate-500">Disabled</p>
+      {/if}
       <p class="mt-1 text-xs text-slate-400">
-        Rain: {snapshot.rain_sensor_active ? 'WET' : 'Dry'} · Soil: {snapshot.soil_wet ? 'WET' : 'Normal'}
+        Rain:
+        {#if !snapshot.rain_sensor_enabled}
+          <span class="text-slate-500">Disabled</span>
+        {:else if snapshot.rain_sensor_active}
+          <span class="font-semibold text-amber-300">WET</span>
+        {:else}
+          <span class="text-slate-200">Dry</span>
+        {/if}
+        · Soil:
+        {#if !snapshot.soil_sensor_enabled}
+          <span class="text-slate-500">Disabled</span>
+        {:else if snapshot.soil_wet}
+          <span class="font-semibold text-amber-300">WET</span>
+        {:else}
+          <span class="text-slate-200">Normal</span>
+        {/if}
       </p>
     </div>
 

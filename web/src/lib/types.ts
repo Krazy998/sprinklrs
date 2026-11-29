@@ -81,8 +81,11 @@ export interface ControllerSnapshot {
   queue: QueueItemSnapshot[];
   weather_scale_pct: number;
   weather_decision: WeatherDecision;
+  rain_sensor_enabled: boolean;
   rain_sensor_active: boolean;
+  soil_sensor_enabled: boolean;
   soil_wet: boolean;
+  flow_sensor_enabled: boolean;
   flow_rate_lpm: number;
   leak_alarm: boolean;
   last_safety_trip: string | null;
@@ -157,6 +160,15 @@ export interface SensorSettings {
   burst_threshold_lpm: number;
 }
 
+export type TlsMode = 'self_signed' | 'custom';
+
+export interface TlsSettings {
+  enabled: boolean;
+  mode: TlsMode;
+  custom_cert_pem: string | null;
+  custom_key_pem: string | null;
+}
+
 export interface SystemSettings {
   num_boards: number;
   timezone: string | null;
@@ -166,6 +178,7 @@ export interface SystemSettings {
   weather: WeatherPolicy;
   mqtt: MqttSettings;
   sensors: SensorSettings;
+  tls: TlsSettings;
 }
 
 export interface AnalyticsSummary {
@@ -252,6 +265,7 @@ export interface SystemInfoResponse {
   process_rss_mb: number | null;
   db_path: string;
   db_size_kb: number | null;
+  tls_active: boolean;
   mqtt_enabled: boolean;
   mqtt_connected: boolean;
   mqtt_last_error: string | null;
