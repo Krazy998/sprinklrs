@@ -160,9 +160,13 @@ async fn run_engine_loop(state: Arc<AppState>) {
             }
         }
 
-        // Notify systemd watchdog every 10 seconds
+        // Notify systemd watchdog and periodically refresh OSPi shift registers every 10 seconds
+        // (recovers cleanly from any 24VAC inductive EMI disturbance).
         if tick_count % 10 == 0 {
             sd_notify("WATCHDOG=1");
+            if let Ok(mut drv) = state.driver.lock() {
+                let _ = drv.refresh();
+            }
         }
 
         // Check deferred binary swap once valves are idle

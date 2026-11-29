@@ -50,6 +50,10 @@ impl ValveDriver for DryRunDriver {
         Ok(())
     }
 
+    fn refresh(&mut self) -> Result<(), HardwareError> {
+        Ok(())
+    }
+
     fn emergency_all_off(&mut self) -> Result<(), HardwareError> {
         self.shadow_state.fill(false);
         warn!("[DRY-RUN] emergency_all_off executed");

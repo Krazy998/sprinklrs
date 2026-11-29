@@ -74,6 +74,10 @@ pub trait ValveDriver: Send {
     /// to prevent simultaneous solenoid inrush spikes.
     fn apply_zones(&mut self, active: &[ZoneId]) -> Result<(), HardwareError>;
 
+    /// Re-shifts the current shadow state to the physical shift registers to recover
+    /// from any 24VAC inductive EMI disturbance (matches OpenSprinkler hardware refresh).
+    fn refresh(&mut self) -> Result<(), HardwareError>;
+
     /// Immediately de-energizes all zones and pulls OE=HIGH (fail-safe).
     fn emergency_all_off(&mut self) -> Result<(), HardwareError>;
 
