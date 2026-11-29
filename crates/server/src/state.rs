@@ -1,24 +1,28 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use chrono::Utc;
 use sprinklrs_core::model::{ControllerSnapshot, ZoneId};
 use sprinklrs_core::scheduler::IrrigationEngine;
 use sprinklrs_core::storage::Store;
 use sprinklrs_core::weather::WeatherSnapshot;
-use sprinklrs_hardware::sensors::SensorDriver;
-use sprinklrs_hardware::ValveDriver;
+use sprinklrs_hardware::sensors::{SensorDriver, SensorReadings};
+use sprinklrs_hardware::{HardwareConfig, ValveDriver};
 use sprinklrs_updater::{ReleaseInfo, UpdateState, UpdaterConfig};
 use tokio::sync::{broadcast, RwLock};
 use tracing::{error, info, warn};
 
 pub struct AppState {
+    pub started_at: Instant,
     pub dry_run: bool,
     pub data_dir: PathBuf,
+    pub hw_config: HardwareConfig,
     pub github_token: Option<String>,
     pub driver: Mutex<Box<dyn ValveDriver>>,
     pub sensors: Mutex<Box<dyn SensorDriver>>,
+    pub last_sensor_readings: Mutex<SensorReadings>,
     pub engine: Mutex<IrrigationEngine>,
     pub store: Mutex<Store>,
     pub weather_cache: RwLock<Option<WeatherSnapshot>>,
@@ -27,6 +31,7 @@ pub struct AppState {
     pub staged_update: RwLock<Option<(String, PathBuf)>>,
     pub ws_tx: broadcast::Sender<ControllerSnapshot>,
     pub mqtt_connected: AtomicBool,
+    pub mqtt_last_error: RwLock<Option<String>>,
 }
 
 impl AppState {

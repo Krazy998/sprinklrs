@@ -6,17 +6,17 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sprinklrs_core::model::{
-    AnalyticsSummary, ControllerSnapshot, DayPreview, Program, SystemSettings, ZoneConfig, ZoneId,
+    AnalyticsSummary, ControllerSnapshot, DayPreview, MqttSettings, Program, SystemSettings,
+    ZoneConfig, ZoneId,
 };
 use sprinklrs_core::scheduler::preview_7_days;
-use sprinklrs_core::storage::ApiTokenRecord;
-use sprinklrs_core::weather::{fetch_open_meteo, WeatherSnapshot};
+use sprinklrs_core::weather::{fetch_open_meteo, WeatherPolicy, WeatherSnapshot};
 use sprinklrs_updater::github::{
     download_and_verify_release, fetch_latest_release, is_newer_version,
 };
@@ -30,6 +30,7 @@ use crate::auth::{
     SESSION_COOKIE_NAME,
 };
 use crate::state::AppState;
+use crate::system::{collect_system_info, SystemInfoResponse};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
 
@@ -53,8 +54,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Protected live status & WebSocket
         .route("/api/status", get(status))
         .route("/api/ws", get(ws_handler))
-        // Zones
-        .route("/api/zones", get(list_zones))
+        // Zones (bulk save + single update + run/stop)
+        .route("/api/zones", get(list_zones).put(update_zones_bulk))
         .route("/api/zones/{id}", put(update_zone))
         .route("/api/zones/{id}/run", post(run_zone))
         .route("/api/zones/{id}/stop", post(stop_zone))
@@ -78,9 +79,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/weather/refresh", post(refresh_weather))
         .route("/api/analytics", get(get_analytics))
         .route("/api/settings", get(get_settings).put(update_settings))
-        // API tokens
-        .route("/api/auth/tokens", get(list_tokens).post(create_token))
-        .route("/api/auth/tokens/{id}", delete(delete_token))
+        .route("/api/settings/weather", put(update_weather_settings))
+        .route("/api/settings/mqtt", put(update_mqtt_settings))
+        // System diagnostics & GPIO inspector
+        .route("/api/system", get(get_system_info))
         // Updater
         .route("/api/updater", get(get_updater))
         .route("/api/updater/check", post(check_updater))
@@ -307,7 +309,6 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.ws_tx.subscribe();
 
-    // Send initial snapshot immediately upon connection
     if let Ok(text) = serde_json::to_string(&state.current_snapshot()) {
         if sender.send(Message::Text(text.into())).await.is_err() {
             return;
@@ -354,6 +355,35 @@ async fn list_zones(
         .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
         .list_zones()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(zones))
+}
+
+async fn update_zones_bulk(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(mut incoming): Json<Vec<ZoneConfig>>,
+) -> ApiResult<Vec<ZoneConfig>> {
+    for z in &mut incoming {
+        if z.max_runtime_secs == 0 {
+            z.max_runtime_secs = 60;
+        }
+    }
+    let zones = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .upsert_zones_bulk(&incoming)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .list_zones()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_zones(zones.clone());
+    }
+    state.broadcast_snapshot();
     Ok(Json(zones))
 }
 
@@ -749,72 +779,72 @@ async fn update_settings(
     Ok(Json(settings))
 }
 
-// ---- API Tokens ----
-
-async fn list_tokens(
-    _auth: AuthUser,
-    State(state): State<Arc<AppState>>,
-) -> ApiResult<Vec<ApiTokenRecord>> {
-    let tokens = state
-        .store
-        .lock()
-        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
-        .list_api_tokens()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(tokens))
-}
-
 #[derive(Deserialize)]
-struct CreateTokenReq {
-    name: String,
+struct WeatherSettingsUpdate {
+    timezone_offset_mins: i32,
+    weather: WeatherPolicy,
 }
 
-#[derive(Serialize)]
-struct CreatedTokenResp {
-    record: ApiTokenRecord,
-    plaintext_token: String,
-}
-
-async fn create_token(
+async fn update_weather_settings(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreateTokenReq>,
-) -> ApiResult<CreatedTokenResp> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(api_err(StatusCode::BAD_REQUEST, "token name required"));
+    Json(req): Json<WeatherSettingsUpdate>,
+) -> ApiResult<SystemSettings> {
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.timezone_offset_mins = req.timezone_offset_mins;
+        settings.weather = req.weather;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
     }
-    let raw = format!("spk_{}", generate_secret_token());
-    let prefix = raw[..12].to_string();
-    let hashed = hash_token(&raw);
-    let record = state
-        .store
-        .lock()
-        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
-        .create_api_token(name, &prefix, &hashed)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(CreatedTokenResp {
-        record,
-        plaintext_token: raw,
-    }))
+    state.broadcast_snapshot();
+    Ok(Json(updated))
 }
 
-async fn delete_token(
+async fn update_mqtt_settings(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
-    Path(id): Path<i64>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
-    let ok = state
-        .store
-        .lock()
-        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
-        .delete_api_token(id)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if ok {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(api_err(StatusCode::NOT_FOUND, "token not found"))
+    Json(mqtt): Json<MqttSettings>,
+) -> ApiResult<SystemSettings> {
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.mqtt = mqtt;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
     }
+    state.broadcast_snapshot();
+    Ok(Json(updated))
+}
+
+// ---- System Diagnostics & GPIO Inspector ----
+
+async fn get_system_info(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<SystemInfoResponse> {
+    Json(collect_system_info(&state).await)
 }
 
 // ---- Signed Auto-Updater ----

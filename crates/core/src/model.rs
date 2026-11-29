@@ -133,13 +133,19 @@ fn default_true() -> bool {
 }
 
 /// MQTT / Home Assistant Auto-Discovery configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MqttSettings {
     pub enabled: bool,
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default)]
+    pub tls_ca_pem: Option<String>,
+    #[serde(default)]
+    pub tls_insecure_skip_verify: bool,
     pub discovery_prefix: String,
     pub base_topic: String,
     pub client_id: String,
@@ -153,6 +159,9 @@ impl Default for MqttSettings {
             port: 1883,
             username: None,
             password: None,
+            use_tls: false,
+            tls_ca_pem: None,
+            tls_insecure_skip_verify: false,
             discovery_prefix: "homeassistant".to_string(),
             base_topic: "sprinklrs".to_string(),
             client_id: "sprinklrs-pi".to_string(),

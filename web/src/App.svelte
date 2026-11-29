@@ -3,11 +3,11 @@
   import { apiFetch, connectStatusSocket } from './lib/api';
   import type {
     AnalyticsSummary,
-    ApiTokenRecord,
     AuthStatus,
     ControllerSnapshot,
     DayPreview,
     Program,
+    SystemInfoResponse,
     SystemSettings,
     UpdaterStatus,
     ZoneConfig,
@@ -18,8 +18,9 @@
   import PreviewTab from './components/PreviewTab.svelte';
   import AnalyticsTab from './components/AnalyticsTab.svelte';
   import SettingsTab from './components/SettingsTab.svelte';
+  import SystemTab from './components/SystemTab.svelte';
 
-  type Tab = 'dashboard' | 'programs' | 'preview' | 'analytics' | 'settings';
+  type Tab = 'dashboard' | 'programs' | 'preview' | 'analytics' | 'settings' | 'system';
 
   let auth = $state<AuthStatus | null>(null);
   let activeTab = $state<Tab>('dashboard');
@@ -32,20 +33,20 @@
   let analytics = $state<AnalyticsSummary | null>(null);
   let analyticsDays = $state(14);
   let settings = $state<SystemSettings | null>(null);
-  let tokens = $state<ApiTokenRecord[]>([]);
+  let systemInfo = $state<SystemInfoResponse | null>(null);
   let updater = $state<UpdaterStatus | null>(null);
 
   let disconnectWs: (() => void) | null = null;
 
   async function loadAllData() {
-    const [s, z, p, pr, an, cfg, tk, up] = await Promise.all([
+    const [s, z, p, pr, an, cfg, sys, up] = await Promise.all([
       apiFetch<ControllerSnapshot>('/api/status'),
       apiFetch<ZoneConfig[]>('/api/zones'),
       apiFetch<Program[]>('/api/programs'),
       apiFetch<DayPreview[]>('/api/schedule/preview'),
       apiFetch<AnalyticsSummary>(`/api/analytics?days=${analyticsDays}`),
       apiFetch<SystemSettings>('/api/settings'),
-      apiFetch<ApiTokenRecord[]>('/api/auth/tokens'),
+      apiFetch<SystemInfoResponse>('/api/system'),
       apiFetch<UpdaterStatus>('/api/updater'),
     ]);
     snapshot = s;
@@ -54,7 +55,16 @@
     preview = pr;
     analytics = an;
     settings = cfg;
-    tokens = tk;
+    systemInfo = sys;
+    updater = up;
+  }
+
+  async function refreshSystemInfo() {
+    const [sys, up] = await Promise.all([
+      apiFetch<SystemInfoResponse>('/api/system'),
+      apiFetch<UpdaterStatus>('/api/updater'),
+    ]);
+    systemInfo = sys;
     updater = up;
   }
 
@@ -89,6 +99,13 @@
   async function changeAnalyticsDays(d: number) {
     analyticsDays = d;
     analytics = await apiFetch<AnalyticsSummary>(`/api/analytics?days=${d}`);
+  }
+
+  function selectTab(id: Tab) {
+    activeTab = id;
+    if (id === 'system') {
+      refreshSystemInfo();
+    }
   }
 
   onMount(() => {
@@ -159,9 +176,10 @@
         ['preview', '7-Day Preview'],
         ['analytics', 'Analytics'],
         ['settings', 'Settings'],
+        ['system', 'System'],
       ] as [id, label]}
         <button
-          onclick={() => (activeTab = id as Tab)}
+          onclick={() => selectTab(id as Tab)}
           class="rounded-lg px-3.5 py-2 text-xs font-semibold transition {activeTab === id
             ? 'bg-emerald-500 text-slate-950'
             : 'border border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'}"
@@ -180,7 +198,9 @@
     {:else if activeTab === 'analytics'}
       <AnalyticsTab {analytics} days={analyticsDays} onChangeDays={changeAnalyticsDays} />
     {:else if activeTab === 'settings' && settings}
-      <SettingsTab {zones} {settings} {tokens} {updater} onRefresh={loadAllData} />
+      <SettingsTab {zones} {settings} {systemInfo} onRefresh={loadAllData} />
+    {:else if activeTab === 'system'}
+      <SystemTab {systemInfo} {updater} onRefresh={refreshSystemInfo} />
     {/if}
   </div>
 {/if}

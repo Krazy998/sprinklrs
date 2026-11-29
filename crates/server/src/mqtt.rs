@@ -1,11 +1,16 @@
-//! Home Assistant MQTT Auto-Discovery and LWT availability bridge.
+//! Home Assistant MQTT Auto-Discovery and LWT availability bridge with TLS support.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS};
+use rumqttc::{
+    AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, TlsConfiguration, Transport,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde_json::json;
 use sprinklrs_core::model::{ControllerSnapshot, MqttSettings, ZoneConfig, ZoneId, ZoneRole};
 use sprinklrs_updater::UpdateState;
@@ -15,6 +20,84 @@ use crate::state::AppState;
 
 pub const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
 pub const DEFAULT_BASE_TOPIC: &str = "sprinklrs";
+
+/// Opt-in certificate verifier for LAN Mosquitto brokers using self-signed certificates.
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+fn configure_transport(opts: &mut MqttOptions, cfg: &MqttSettings) {
+    if !cfg.use_tls {
+        return;
+    }
+
+    if cfg.tls_insecure_skip_verify {
+        let client_cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth();
+        opts.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
+            Arc::new(client_cfg),
+        )));
+    } else if let Some(ca) = cfg
+        .tls_ca_pem
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        opts.set_transport(Transport::tls_with_config(TlsConfiguration::Simple {
+            ca: ca.as_bytes().to_vec(),
+            alpn: None,
+            client_auth: None,
+        }));
+    } else {
+        opts.set_transport(Transport::tls_with_default_config());
+    }
+}
 
 fn device_block() -> serde_json::Value {
     json!({
@@ -36,7 +119,6 @@ async fn publish_discovery(
     let avail = format!("{base}/availability");
     let dev = device_block();
 
-    // 1. Native `valve` entities for every enabled standard zone
     for z in zones {
         if !z.enabled || z.role != ZoneRole::Standard {
             continue;
@@ -66,7 +148,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 2. Switches: System Pause & Rain Delay
     for (slug, name) in [
         ("system_pause", "System Pause"),
         ("rain_delay", "Rain Delay"),
@@ -91,7 +172,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 3. Buttons: Emergency All-Off, Skip Zone, Check Updates
     for (slug, name, icon) in [
         ("emergency_stop", "Emergency All-Off", "mdi:alert-octagon"),
         ("skip_zone", "Skip Active Zone", "mdi:skip-next"),
@@ -116,7 +196,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 4. Numbers: Rain Delay Hours & Quick-Run Minutes
     for (slug, name, min, max, unit) in [
         ("rain_delay_hours", "Rain Delay Hours", 0, 168, "h"),
         (
@@ -149,7 +228,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 5. Sensors: Weather ETo Scale %, Flow Rate L/min, Active Remaining Seconds
     for (slug, name, unit, state_class) in [
         ("weather_scale", "Weather ETo Scale", "%", "measurement"),
         ("flow_rate", "Water Flow Rate", "L/min", "measurement"),
@@ -179,7 +257,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 6. Binary Sensors: Rain, Soil Moisture, Leak/Burst Alarm
     for (slug, name, dev_class) in [
         ("rain_sensor", "Rain Sensor", "moisture"),
         ("soil_wet", "Soil Moisture Wet", "moisture"),
@@ -205,7 +282,6 @@ async fn publish_discovery(
             .await?;
     }
 
-    // 7. Firmware `update` entity
     let update_payload = json!({
         "name": "Firmware",
         "unique_id": "sprinklrs_firmware_update",
@@ -455,7 +531,8 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
 
         if !cfg.enabled || cfg.host.trim().is_empty() {
             state.mqtt_connected.store(false, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            *state.mqtt_last_error.write().await = None;
+            tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
 
@@ -467,17 +544,28 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
             QoS::AtLeastOnce,
             true,
         ));
-        if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
-            if !user.is_empty() {
-                opts.set_credentials(user, pass);
-            }
+        if let Some(user) = cfg
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let pass = cfg.password.as_deref().unwrap_or("");
+            opts.set_credentials(user, pass);
         }
+        configure_transport(&mut opts, &cfg);
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
         let mut rx = state.ws_tx.subscribe();
         let base = cfg.base_topic.clone();
 
-        info!(host = %cfg.host, port = cfg.port, base = %base, "connecting to Home Assistant MQTT broker");
+        info!(
+            host = %cfg.host,
+            port = cfg.port,
+            tls = cfg.use_tls,
+            base = %base,
+            "connecting to Home Assistant MQTT broker"
+        );
 
         loop {
             tokio::select! {
@@ -485,6 +573,7 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                     match ev {
                         Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                             state.mqtt_connected.store(true, Ordering::Relaxed);
+                            *state.mqtt_last_error.write().await = None;
                             info!("connected to MQTT broker; publishing HA Auto-Discovery configs");
                             let _ = client
                                 .publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online")
@@ -513,6 +602,7 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                         Ok(_) => {}
                         Err(err) => {
                             state.mqtt_connected.store(false, Ordering::Relaxed);
+                            *state.mqtt_last_error.write().await = Some(err.to_string());
                             warn!(%err, "MQTT connection error; retrying in 10s");
                             break;
                         }
@@ -533,17 +623,13 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                 }
             }
 
-            // Re-check whether MQTT settings were toggled off
-            let still_enabled = state
+            // Reconnect immediately if any MQTT setting was changed
+            let current_cfg = state
                 .engine
                 .lock()
-                .map(|e| {
-                    e.settings().mqtt.enabled
-                        && e.settings().mqtt.host == cfg.host
-                        && e.settings().mqtt.port == cfg.port
-                })
-                .unwrap_or(false);
-            if !still_enabled {
+                .map(|e| e.settings().mqtt.clone())
+                .unwrap_or_default();
+            if current_cfg != cfg {
                 let _ = client
                     .publish(
                         format!("{base}/availability"),
@@ -558,6 +644,6 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
         }
 
         state.mqtt_connected.store(false, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }

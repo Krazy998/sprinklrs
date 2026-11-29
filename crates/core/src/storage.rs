@@ -26,15 +26,6 @@ pub struct UserRecord {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiTokenRecord {
-    pub id: i64,
-    pub name: String,
-    pub prefix: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-}
-
 /// SQLite-backed persistence configured with WAL mode and strict foreign keys.
 pub struct Store {
     conn: Connection,
@@ -218,6 +209,38 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_zones_bulk(&self, zones: &[ZoneConfig]) -> Result<(), StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        for z in zones {
+            tx.execute(
+                "INSERT INTO zones \
+                 (id, name, enabled, role, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   name=excluded.name, enabled=excluded.enabled, role=excluded.role, \
+                   group_id=excluded.group_id, max_runtime_secs=excluded.max_runtime_secs, \
+                   master_on_offset_secs=excluded.master_on_offset_secs, \
+                   master_off_offset_secs=excluded.master_off_offset_secs, \
+                   ignore_weather=excluded.ignore_weather, \
+                   ignore_rain_sensor=excluded.ignore_rain_sensor",
+                params![
+                    z.id.0 as i64,
+                    z.name,
+                    z.enabled as i64,
+                    z.role.as_str(),
+                    z.group_id as i64,
+                    z.max_runtime_secs as i64,
+                    z.master_on_offset_secs as i64,
+                    z.master_off_offset_secs as i64,
+                    z.ignore_weather as i64,
+                    z.ignore_rain_sensor as i64,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upsert_zone(&self, z: &ZoneConfig) -> Result<(), StorageError> {
@@ -559,76 +582,6 @@ impl Store {
             params![token_hash],
         )?;
         Ok(())
-    }
-
-    pub fn create_api_token(
-        &self,
-        name: &str,
-        prefix: &str,
-        token_hash: &str,
-    ) -> Result<ApiTokenRecord, StorageError> {
-        let now = Utc::now();
-        self.conn.execute(
-            "INSERT INTO api_tokens (name, prefix, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![name, prefix, token_hash, now.to_rfc3339()],
-        )?;
-        Ok(ApiTokenRecord {
-            id: self.conn.last_insert_rowid(),
-            name: name.to_string(),
-            prefix: prefix.to_string(),
-            created_at: now,
-            last_used_at: None,
-        })
-    }
-
-    pub fn validate_api_token(&self, token_hash: &str) -> Result<Option<String>, StorageError> {
-        let row: Option<(i64, String)> = self
-            .conn
-            .query_row(
-                "SELECT id, name FROM api_tokens WHERE token_hash = ?1",
-                params![token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, name)) = row {
-            let _ = self.conn.execute(
-                "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2",
-                params![Utc::now().to_rfc3339(), id],
-            );
-            return Ok(Some(name));
-        }
-        Ok(None)
-    }
-
-    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, prefix, created_at, last_used_at FROM api_tokens ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let created: String = r.get(3)?;
-            let last_used: Option<String> = r.get(4)?;
-            Ok(ApiTokenRecord {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                prefix: r.get(2)?,
-                created_at: DateTime::parse_from_rfc3339(&created)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                last_used_at: last_used.and_then(|s| {
-                    DateTime::parse_from_rfc3339(&s)
-                        .ok()
-                        .map(|d| d.with_timezone(&Utc))
-                }),
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn delete_api_token(&self, id: i64) -> Result<bool, StorageError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM api_tokens WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
     }
 }
 
