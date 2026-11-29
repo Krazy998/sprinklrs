@@ -1,14 +1,100 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use axum::extract::State;
-use axum::routing::get;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
-use serde::Serialize;
-use sprinklrs_core::model::ControllerSnapshot;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use sprinklrs_core::model::{
+    AnalyticsSummary, ControllerSnapshot, DayPreview, Program, SystemSettings, ZoneConfig, ZoneId,
+};
+use sprinklrs_core::scheduler::preview_7_days;
+use sprinklrs_core::storage::ApiTokenRecord;
+use sprinklrs_core::weather::{fetch_open_meteo, WeatherSnapshot};
+use sprinklrs_updater::github::{
+    download_and_verify_release, fetch_latest_release, is_newer_version,
+};
+use sprinklrs_updater::{UpdateState, RELEASE_PUBLIC_KEY_HEX};
 use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
 
-use crate::{assets, AppState};
+use crate::assets;
+use crate::auth::{
+    generate_secret_token, hash_password, hash_token, verify_password, AuthUser,
+    SESSION_COOKIE_NAME,
+};
+use crate::state::AppState;
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    (status, Json(ErrorBody { error: msg.into() }))
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        // Public endpoints
+        .route("/api/health", get(health))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        // Protected live status & WebSocket
+        .route("/api/status", get(status))
+        .route("/api/ws", get(ws_handler))
+        // Zones
+        .route("/api/zones", get(list_zones))
+        .route("/api/zones/{id}", put(update_zone))
+        .route("/api/zones/{id}/run", post(run_zone))
+        .route("/api/zones/{id}/stop", post(stop_zone))
+        // Programs
+        .route("/api/programs", get(list_programs).post(create_program))
+        .route(
+            "/api/programs/{id}",
+            put(update_program).delete(delete_program),
+        )
+        .route("/api/programs/{id}/run", post(run_program_now))
+        // Queue & safety controls
+        .route("/api/queue/pause", post(pause_queue))
+        .route("/api/queue/resume", post(resume_queue))
+        .route("/api/queue/skip", post(skip_queue))
+        .route("/api/queue/emergency-stop", post(emergency_stop))
+        .route("/api/queue/rain-delay", post(set_rain_delay))
+        .route("/api/queue/clear-alarms", post(clear_alarms))
+        // 7-day preview, weather, analytics, settings
+        .route("/api/schedule/preview", get(schedule_preview))
+        .route("/api/weather", get(get_weather))
+        .route("/api/weather/refresh", post(refresh_weather))
+        .route("/api/analytics", get(get_analytics))
+        .route("/api/settings", get(get_settings).put(update_settings))
+        // API tokens
+        .route("/api/auth/tokens", get(list_tokens).post(create_token))
+        .route("/api/auth/tokens/{id}", delete(delete_token))
+        // Updater
+        .route("/api/updater", get(get_updater))
+        .route("/api/updater/check", post(check_updater))
+        .route("/api/updater/install", post(install_updater))
+        .route("/api/updater/rollback", post(rollback_updater))
+        // Dry-run sensor simulator
+        .route("/api/sensors/simulate", post(simulate_sensors))
+        // Embedded Svelte PWA
+        .fallback(assets::static_handler)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+// ---- Health & Auth ----
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -16,15 +102,7 @@ struct HealthResponse {
     version: &'static str,
     dry_run: bool,
     db_ok: bool,
-}
-
-pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/api/health", get(health))
-        .route("/api/status", get(status))
-        .fallback(assets::static_handler)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+    mqtt_connected: bool,
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -44,22 +122,873 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         dry_run: state.dry_run,
         db_ok,
+        mqtt_connected: state.mqtt_connected.load(Ordering::Relaxed),
     })
 }
 
-async fn status(State(state): State<Arc<AppState>>) -> Json<ControllerSnapshot> {
-    let active_zones = state
+#[derive(Serialize)]
+struct AuthStatusResponse {
+    setup_required: bool,
+    authenticated: bool,
+    username: Option<String>,
+    dry_run: bool,
+}
+
+async fn auth_status(
+    State(state): State<Arc<AppState>>,
+    user: Option<AuthUser>,
+) -> ApiResult<AuthStatusResponse> {
+    let has_user = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock poisoned"))?
+        .has_any_user()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(AuthStatusResponse {
+        setup_required: !has_user,
+        authenticated: user.is_some(),
+        username: user.map(|u| u.principal),
+        dry_run: state.dry_run,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CredentialsReq {
+    username: String,
+    password: String,
+}
+
+fn build_session_cookie(raw_token: &str, max_age_secs: i64) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let val = format!(
+        "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}"
+    );
+    if let Ok(hv) = HeaderValue::from_str(&val) {
+        headers.insert(SET_COOKIE, hv);
+    }
+    headers
+}
+
+async fn auth_setup(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CredentialsReq>,
+) -> Result<(HeaderMap, Json<AuthStatusResponse>), (StatusCode, Json<ErrorBody>)> {
+    let username = req.username.trim();
+    if username.len() < 2 || req.password.len() < 8 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "username must be >= 2 chars and password >= 8 chars",
+        ));
+    }
+
+    let pw_hash =
+        hash_password(&req.password).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let raw_token = generate_secret_token();
+    let tok_hash = hash_token(&raw_token);
+    let expires = Utc::now() + chrono::Duration::days(30);
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        if store
+            .has_any_user()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                "initial admin already configured",
+            ));
+        }
+        let uid = store
+            .create_user(username, &pw_hash)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .create_session(&tok_hash, uid, expires)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    info!(username, "created initial administrator account");
+    let headers = build_session_cookie(&raw_token, 30 * 86400);
+    Ok((
+        headers,
+        Json(AuthStatusResponse {
+            setup_required: false,
+            authenticated: true,
+            username: Some(username.to_string()),
+            dry_run: state.dry_run,
+        }),
+    ))
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CredentialsReq>,
+) -> Result<(HeaderMap, Json<AuthStatusResponse>), (StatusCode, Json<ErrorBody>)> {
+    let user = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .find_user_by_username(req.username.trim())
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+
+    let Some(user) = user else {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "invalid credentials"));
+    };
+    if !verify_password(&req.password, &user.password_hash) {
+        return Err(api_err(StatusCode::UNAUTHORIZED, "invalid credentials"));
+    }
+
+    let raw_token = generate_secret_token();
+    let tok_hash = hash_token(&raw_token);
+    let expires = Utc::now() + chrono::Duration::days(30);
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .create_session(&tok_hash, user.id, expires)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+
+    let headers = build_session_cookie(&raw_token, 30 * 86400);
+    Ok((
+        headers,
+        Json(AuthStatusResponse {
+            setup_required: false,
+            authenticated: true,
+            username: Some(user.username),
+            dry_run: state.dry_run,
+        }),
+    ))
+}
+
+async fn auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> (HeaderMap, StatusCode) {
+    if let Some(cookie) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
+        for pair in cookie.split(';') {
+            let mut kv = pair.trim().splitn(2, '=');
+            if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+                if k == SESSION_COOKIE_NAME && !v.is_empty() {
+                    let hashed = hash_token(v);
+                    if let Ok(store) = state.store.lock() {
+                        let _ = store.delete_session(&hashed);
+                    }
+                }
+            }
+        }
+    }
+    (build_session_cookie("", 0), StatusCode::NO_CONTENT)
+}
+
+// ---- Live Status & WebSocket ----
+
+async fn status(_auth: AuthUser, State(state): State<Arc<AppState>>) -> Json<ControllerSnapshot> {
+    Json(state.current_snapshot())
+}
+
+async fn ws_handler(
+    _auth: AuthUser,
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.ws_tx.subscribe();
+
+    // Send initial snapshot immediately upon connection
+    if let Ok(text) = serde_json::to_string(&state.current_snapshot()) {
+        if sender.send(Message::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            snap = rx.recv() => {
+                match snap {
+                    Ok(s) => {
+                        if let Ok(text) = serde_json::to_string(&s) {
+                            if sender.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            msg = receiver.next() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = sender.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ---- Zones ----
+
+async fn list_zones(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<ZoneConfig>> {
+    let zones = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .list_zones()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(zones))
+}
+
+async fn update_zone(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u16>,
+    Json(mut zone): Json<ZoneConfig>,
+) -> ApiResult<ZoneConfig> {
+    zone.id = ZoneId(id);
+    if zone.max_runtime_secs == 0 {
+        zone.max_runtime_secs = 60;
+    }
+    let zones = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .upsert_zone(&zone)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .list_zones()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_zones(zones);
+    }
+    state.broadcast_snapshot();
+    Ok(Json(zone))
+}
+
+#[derive(Deserialize)]
+struct QuickRunReq {
+    duration_secs: u32,
+}
+
+async fn run_zone(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u16>,
+    Json(req): Json<QuickRunReq>,
+) -> ApiResult<ControllerSnapshot> {
+    let queued = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .enqueue_manual(ZoneId(id), req.duration_secs);
+    if queued.is_none() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "zone is disabled, invalid, or master valve",
+        ));
+    }
+    state.broadcast_snapshot();
+    Ok(Json(state.current_snapshot()))
+}
+
+async fn stop_zone(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u16>,
+) -> ApiResult<ControllerSnapshot> {
+    let logs = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .stop_zone(ZoneId(id), Utc::now());
+    if let Ok(store) = state.store.lock() {
+        for l in &logs {
+            let _ = store.insert_run_log(l);
+        }
+    }
+    state.broadcast_snapshot();
+    Ok(Json(state.current_snapshot()))
+}
+
+// ---- Programs ----
+
+async fn list_programs(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<Program>> {
+    let progs = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .list_programs()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(progs))
+}
+
+async fn create_program(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(prog): Json<Program>,
+) -> ApiResult<Program> {
+    let (created, all) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let created = store
+            .create_program(&prog)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let all = store
+            .list_programs()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (created, all)
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_programs(all);
+    }
+    Ok(Json(created))
+}
+
+async fn update_program(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+    Json(mut prog): Json<Program>,
+) -> ApiResult<Program> {
+    prog.id = id;
+    let all = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let ok = store
+            .update_program(&prog)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !ok {
+            return Err(api_err(StatusCode::NOT_FOUND, "program not found"));
+        }
+        store
+            .list_programs()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_programs(all);
+    }
+    Ok(Json(prog))
+}
+
+async fn delete_program(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let all = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let ok = store
+            .delete_program(id)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !ok {
+            return Err(api_err(StatusCode::NOT_FOUND, "program not found"));
+        }
+        store
+            .list_programs()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_programs(all);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_program_now(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u32>,
+) -> ApiResult<ControllerSnapshot> {
+    let added = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .trigger_program_now(id, 100);
+    if added.is_none() {
+        return Err(api_err(StatusCode::NOT_FOUND, "program not found"));
+    }
+    state.broadcast_snapshot();
+    Ok(Json(state.current_snapshot()))
+}
+
+// ---- Queue & Safety Controls ----
+
+async fn pause_queue(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<ControllerSnapshot> {
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.pause();
+    }
+    state.apply_desired_zones(&[]);
+    state.broadcast_snapshot();
+    Json(state.current_snapshot())
+}
+
+async fn resume_queue(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<ControllerSnapshot> {
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.resume();
+    }
+    state.broadcast_snapshot();
+    Json(state.current_snapshot())
+}
+
+async fn skip_queue(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<ControllerSnapshot> {
+    let log = state
+        .engine
+        .lock()
+        .ok()
+        .and_then(|mut eng| eng.skip_current(Utc::now()));
+    if let Some(l) = log {
+        if let Ok(store) = state.store.lock() {
+            let _ = store.insert_run_log(&l);
+        }
+    }
+    state.broadcast_snapshot();
+    Json(state.current_snapshot())
+}
+
+async fn emergency_stop(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<ControllerSnapshot> {
+    state.emergency_all_off();
+    Json(state.current_snapshot())
+}
+
+#[derive(Deserialize)]
+struct RainDelayReq {
+    hours: u32,
+}
+
+async fn set_rain_delay(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RainDelayReq>,
+) -> Json<ControllerSnapshot> {
+    if let Ok(mut eng) = state.engine.lock() {
+        let until = if req.hours > 0 {
+            Some(Utc::now() + chrono::Duration::hours(req.hours.min(720) as i64))
+        } else {
+            None
+        };
+        eng.set_rain_delay(until);
+    }
+    state.broadcast_snapshot();
+    Json(state.current_snapshot())
+}
+
+async fn clear_alarms(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<ControllerSnapshot> {
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.clear_safety_alarms();
+    }
+    state.broadcast_snapshot();
+    Json(state.current_snapshot())
+}
+
+// ---- 7-Day Preview, Weather, Analytics, Settings ----
+
+async fn schedule_preview(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<DayPreview>> {
+    let (zones, programs, settings) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let zones = store
+            .list_zones()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let programs = store
+            .list_programs()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (zones, programs, settings)
+    };
+
+    let weather = state.weather_cache.read().await.clone();
+    let forecasts = weather.map(|w| w.daily).unwrap_or_default();
+    let local_today =
+        (Utc::now() + chrono::Duration::minutes(settings.timezone_offset_mins as i64)).date_naive();
+
+    let days = preview_7_days(
+        local_today,
+        &zones,
+        &programs,
+        settings.timezone_offset_mins,
+        &settings.weather,
+        &forecasts,
+    );
+    Ok(Json(days))
+}
+
+async fn get_weather(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<Option<WeatherSnapshot>> {
+    Json(state.weather_cache.read().await.clone())
+}
+
+async fn refresh_weather(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<WeatherSnapshot> {
+    let policy = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .settings()
+        .weather
+        .clone();
+
+    let snap = fetch_open_meteo(&policy)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    *state.weather_cache.write().await = Some(snap.clone());
+    if let Ok(store) = state.store.lock() {
+        let _ = store.save_weather_cache(&snap);
+    }
+    state.broadcast_snapshot();
+    Ok(Json(snap))
+}
+
+#[derive(Deserialize)]
+struct AnalyticsQuery {
+    days: Option<u32>,
+}
+
+async fn get_analytics(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AnalyticsQuery>,
+) -> ApiResult<AnalyticsSummary> {
+    let days = q.days.unwrap_or(14).clamp(1, 365);
+    let summary = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .analytics_summary(days)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(summary))
+}
+
+async fn get_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<SystemSettings> {
+    let settings = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .load_settings()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(settings))
+}
+
+async fn update_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(settings): Json<SystemSettings>,
+) -> ApiResult<SystemSettings> {
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(settings.clone());
+    }
+    state.broadcast_snapshot();
+    Ok(Json(settings))
+}
+
+// ---- API Tokens ----
+
+async fn list_tokens(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<ApiTokenRecord>> {
+    let tokens = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .list_api_tokens()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(tokens))
+}
+
+#[derive(Deserialize)]
+struct CreateTokenReq {
+    name: String,
+}
+
+#[derive(Serialize)]
+struct CreatedTokenResp {
+    record: ApiTokenRecord,
+    plaintext_token: String,
+}
+
+async fn create_token(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateTokenReq>,
+) -> ApiResult<CreatedTokenResp> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "token name required"));
+    }
+    let raw = format!("spk_{}", generate_secret_token());
+    let prefix = raw[..12].to_string();
+    let hashed = hash_token(&raw);
+    let record = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .create_api_token(name, &prefix, &hashed)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(CreatedTokenResp {
+        record,
+        plaintext_token: raw,
+    }))
+}
+
+async fn delete_token(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let ok = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .delete_api_token(id)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_err(StatusCode::NOT_FOUND, "token not found"))
+    }
+}
+
+// ---- Signed Auto-Updater ----
+
+#[derive(Serialize)]
+struct UpdaterStatusResp {
+    current_version: &'static str,
+    repo: &'static str,
+    token_configured: bool,
+    state: UpdateState,
+}
+
+async fn get_updater(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<UpdaterStatusResp> {
+    Json(UpdaterStatusResp {
+        current_version: env!("CARGO_PKG_VERSION"),
+        repo: sprinklrs_updater::GITHUB_REPO,
+        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
+        state: state.update_state.read().await.clone(),
+    })
+}
+
+pub async fn perform_update_check(state: &Arc<AppState>) -> UpdateState {
+    *state.update_state.write().await = UpdateState::Checking;
+    let cfg = state.updater_config();
+    let current = env!("CARGO_PKG_VERSION").to_string();
+
+    let next = match fetch_latest_release(&cfg).await {
+        Ok(rel) => {
+            if is_newer_version(&current, &rel.tag_name) {
+                let st = UpdateState::Available {
+                    current,
+                    latest: rel.tag_name.clone(),
+                    html_url: rel.html_url.clone(),
+                };
+                *state.latest_release.write().await = Some(rel);
+                st
+            } else {
+                *state.latest_release.write().await = None;
+                UpdateState::UpToDate { current }
+            }
+        }
+        Err(err) => {
+            warn!(%err, "GitHub release check failed");
+            UpdateState::Failed {
+                reason: err.to_string(),
+            }
+        }
+    };
+
+    *state.update_state.write().await = next.clone();
+    next
+}
+
+pub async fn perform_update_install(state: &Arc<AppState>) -> UpdateState {
+    let release = state.latest_release.read().await.clone();
+    let Some(rel) = release else {
+        return UpdateState::Failed {
+            reason: "no available release cached; run check first".into(),
+        };
+    };
+
+    *state.update_state.write().await = UpdateState::Downloading {
+        version: rel.tag_name.clone(),
+    };
+
+    let cfg = state.updater_config();
+    let staging_dir = state.data_dir.join("updates");
+
+    match download_and_verify_release(&cfg, &rel, RELEASE_PUBLIC_KEY_HEX, &staging_dir).await {
+        Ok(staged_path) => {
+            *state.staged_update.write().await = Some((rel.tag_name.clone(), staged_path));
+            let active_count = state
+                .driver
+                .lock()
+                .map(|d| d.active_zones().len())
+                .unwrap_or(0);
+            if active_count > 0 {
+                let st = UpdateState::DeferredValvesActive {
+                    version: rel.tag_name,
+                };
+                *state.update_state.write().await = st.clone();
+                st
+            } else {
+                state.try_apply_deferred_update().await;
+                state.update_state.read().await.clone()
+            }
+        }
+        Err(err) => {
+            let st = UpdateState::Failed {
+                reason: err.to_string(),
+            };
+            *state.update_state.write().await = st.clone();
+            st
+        }
+    }
+}
+
+async fn check_updater(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<UpdaterStatusResp> {
+    let st = perform_update_check(&state).await;
+    Json(UpdaterStatusResp {
+        current_version: env!("CARGO_PKG_VERSION"),
+        repo: sprinklrs_updater::GITHUB_REPO,
+        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
+        state: st,
+    })
+}
+
+async fn install_updater(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Json<UpdaterStatusResp> {
+    let st = perform_update_install(&state).await;
+    Json(UpdaterStatusResp {
+        current_version: env!("CARGO_PKG_VERSION"),
+        repo: sprinklrs_updater::GITHUB_REPO,
+        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
+        state: st,
+    })
+}
+
+async fn rollback_updater(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<UpdaterStatusResp> {
+    let active_count = state
         .driver
         .lock()
-        .map(|drv| drv.active_zones())
-        .unwrap_or_default();
+        .map(|d| d.active_zones().len())
+        .unwrap_or(1);
+    let current_bin = std::env::current_exe()
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sprinklrs_updater::swap::rollback_binary(&current_bin, active_count)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
 
-    Json(ControllerSnapshot {
-        timestamp: Utc::now(),
-        dry_run: state.dry_run,
-        paused: false,
-        rain_delay_until: None,
-        active_zones,
-        weather_scale_pct: 100,
-    })
+    let st = UpdateState::ReadyToRestart {
+        version: "previous-backup".into(),
+    };
+    *state.update_state.write().await = st.clone();
+    Ok(Json(UpdaterStatusResp {
+        current_version: env!("CARGO_PKG_VERSION"),
+        repo: sprinklrs_updater::GITHUB_REPO,
+        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
+        state: st,
+    }))
+}
+
+// ---- Dry-Run Sensor Simulation ----
+
+#[derive(Deserialize)]
+struct SimulateSensorsReq {
+    rain_detected: bool,
+    soil_wet: bool,
+    flow_rate_lpm: f64,
+}
+
+async fn simulate_sensors(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SimulateSensorsReq>,
+) -> ApiResult<ControllerSnapshot> {
+    if !state.dry_run {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "sensor simulation is only available in --dry-run mode",
+        ));
+    }
+    if let Ok(mut sensors) = state.sensors.lock() {
+        sensors.inject_simulated(req.rain_detected, req.soil_wet, req.flow_rate_lpm);
+    }
+    Ok(Json(state.current_snapshot()))
 }

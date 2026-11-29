@@ -1,31 +1,123 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use tracing::warn;
 
-use crate::model::{CycleSoak, ZoneId};
+use crate::model::{
+    ControllerSnapshot, CycleSoak, DayPreview, Program, QueueItemSnapshot, QueueItemState,
+    RunLogEntry, ScheduleCadence, ScheduledRunPreview, StartTrigger, SystemSettings, ZoneConfig,
+    ZoneId, ZoneRole,
+};
+use crate::safety::{RuntimeFuseGuard, SafetyTrip};
+use crate::solar::sunrise_sunset_local_minutes;
+use crate::weather::{
+    evaluate_weather, WeatherDayForecast, WeatherDecision, WeatherObservation, WeatherPolicy,
+};
 
-/// A single queued watering run (from a schedule or manual quick-run).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueEntry {
-    pub zone: ZoneId,
-    pub group_id: u8,
-    pub remaining_secs: u32,
-    pub cycle_soak: Option<CycleSoak>,
-    pub manual: bool,
+/// Internal queue item supporting sequential/concurrent groups and cycle-and-soak.
+#[derive(Debug, Clone)]
+struct ActiveQueueItem {
+    id: u64,
+    zone_id: ZoneId,
+    group_id: u8,
+    state: QueueItemState,
+    total_secs: u32,
+    remaining_secs: u32,
+    elapsed_in_cycle_secs: u32,
+    soak_remaining_secs: u32,
+    master_lead_remaining_secs: u32,
+    cycle_soak: Option<CycleSoak>,
+    manual: bool,
+    source: String,
+    started_at: Option<DateTime<Utc>>,
+    accumulated_run_secs: u32,
+    accumulated_liters: f64,
 }
 
-/// Core irrigation queue supporting manual quick-run, pause/resume, skip, and rain delay.
+/// Output produced by a single 1-second tick of `IrrigationEngine`.
 #[derive(Debug, Default)]
-pub struct RunQueue {
-    entries: VecDeque<QueueEntry>,
+pub struct TickOutcome {
+    /// Physical zones (including master valve / pump start) that MUST be energized right now.
+    pub desired_active_zones: Vec<ZoneId>,
+    /// Newly completed (or stopped) zone runs ready to persist into `run_log`.
+    pub completed_runs: Vec<RunLogEntry>,
+    /// Safety trips triggered on this tick (if any).
+    pub safety_trips: Vec<SafetyTrip>,
+}
+
+/// Sensor inputs fed into each tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SensorInputs {
+    pub rain_detected: bool,
+    pub soil_wet: bool,
+    pub flow_rate_lpm: f64,
+}
+
+/// Core deterministic irrigation controller state machine.
+pub struct IrrigationEngine {
+    zones: HashMap<ZoneId, ZoneConfig>,
+    programs: Vec<Program>,
+    settings: SystemSettings,
+    queue: Vec<ActiveQueueItem>,
+    next_item_id: u64,
     paused: bool,
     rain_delay_until: Option<DateTime<Utc>>,
+    /// Tracks `(program_id, local_date, trigger_minute)` to prevent duplicate triggers in the same minute.
+    triggered_marks: HashSet<(u32, NaiveDate, u16)>,
+    fuse_guard: RuntimeFuseGuard,
+    master_post_lag_secs: u32,
+    last_weather_decision: WeatherDecision,
+    last_sensors: SensorInputs,
+    leak_alarm: bool,
+    last_safety_trip: Option<String>,
 }
 
-impl RunQueue {
-    pub fn enqueue(&mut self, entry: QueueEntry) {
-        self.entries.push_back(entry);
+impl IrrigationEngine {
+    pub fn new(zones: Vec<ZoneConfig>, programs: Vec<Program>, settings: SystemSettings) -> Self {
+        let mut engine = Self {
+            zones: HashMap::new(),
+            programs,
+            settings,
+            queue: Vec::new(),
+            next_item_id: 1,
+            paused: false,
+            rain_delay_until: None,
+            triggered_marks: HashSet::new(),
+            fuse_guard: RuntimeFuseGuard::new(Duration::from_secs(3600)),
+            master_post_lag_secs: 0,
+            last_weather_decision: WeatherDecision::default(),
+            last_sensors: SensorInputs::default(),
+            leak_alarm: false,
+            last_safety_trip: None,
+        };
+        engine.set_zones(zones);
+        engine
+    }
+
+    pub fn set_zones(&mut self, zones: Vec<ZoneConfig>) {
+        self.zones.clear();
+        for z in zones {
+            self.fuse_guard
+                .set_zone_limit(z.id, Duration::from_secs(z.max_runtime_secs.max(1) as u64));
+            self.zones.insert(z.id, z);
+        }
+    }
+
+    pub fn set_programs(&mut self, programs: Vec<Program>) {
+        self.programs = programs;
+    }
+
+    pub fn set_settings(&mut self, settings: SystemSettings) {
+        self.settings = settings;
+    }
+
+    pub fn settings(&self) -> &SystemSettings {
+        &self.settings
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     pub fn pause(&mut self) {
@@ -36,10 +128,6 @@ impl RunQueue {
         self.paused = false;
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.paused
-    }
-
     pub fn set_rain_delay(&mut self, until: Option<DateTime<Utc>>) {
         self.rain_delay_until = until;
     }
@@ -48,27 +136,875 @@ impl RunQueue {
         self.rain_delay_until
     }
 
-    pub fn skip_current(&mut self) -> Option<QueueEntry> {
-        self.entries.pop_front()
+    pub fn clear_safety_alarms(&mut self) {
+        self.leak_alarm = false;
+        self.last_safety_trip = None;
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Returns whether scheduled watering is currently inhibited by pause or an active rain delay.
-    pub fn is_inhibited(&self, now: DateTime<Utc>) -> bool {
-        if self.paused {
-            return true;
+    /// Queues a manual quick-run for a zone (bypasses rain delay and weather skip).
+    pub fn enqueue_manual(&mut self, zone_id: ZoneId, duration_secs: u32) -> Option<u64> {
+        let z = self.zones.get(&zone_id)?;
+        if !z.enabled || duration_secs == 0 || z.role != ZoneRole::Standard {
+            return None;
         }
-        matches!(self.rain_delay_until, Some(until) if now < until)
+        let capped = duration_secs.min(z.max_runtime_secs.max(1));
+        let lead = if z.master_on_offset_secs < 0 {
+            z.master_on_offset_secs.unsigned_abs() as u32
+        } else {
+            0
+        };
+        let id = self.next_item_id;
+        self.next_item_id += 1;
+        self.queue.push(ActiveQueueItem {
+            id,
+            zone_id,
+            group_id: z.group_id,
+            state: QueueItemState::Pending,
+            total_secs: capped,
+            remaining_secs: capped,
+            elapsed_in_cycle_secs: 0,
+            soak_remaining_secs: 0,
+            master_lead_remaining_secs: lead,
+            cycle_soak: None,
+            manual: true,
+            source: "manual".to_string(),
+            started_at: None,
+            accumulated_run_secs: 0,
+            accumulated_liters: 0.0,
+        });
+        Some(id)
+    }
+
+    /// Manually queues all steps of a program immediately.
+    pub fn trigger_program_now(
+        &mut self,
+        program_id: u32,
+        weather_scale_pct: u16,
+    ) -> Option<usize> {
+        let program = self.programs.iter().find(|p| p.id == program_id)?.clone();
+        Some(self.enqueue_program(&program, weather_scale_pct, true))
+    }
+
+    fn enqueue_program(&mut self, program: &Program, scale_pct: u16, manual: bool) -> usize {
+        let mut added = 0;
+        for step in &program.steps {
+            let Some(z) = self.zones.get(&step.zone_id).cloned() else {
+                continue;
+            };
+            if !z.enabled || z.role != ZoneRole::Standard || step.duration_secs == 0 {
+                continue;
+            }
+            let effective_scale = if !program.use_weather || z.ignore_weather || manual {
+                100
+            } else {
+                scale_pct
+            };
+            let scaled_secs = ((step.duration_secs as u64 * effective_scale as u64) / 100) as u32;
+            if scaled_secs == 0 {
+                continue;
+            }
+            let capped = scaled_secs.min(z.max_runtime_secs.max(1));
+            let lead = if z.master_on_offset_secs < 0 {
+                z.master_on_offset_secs.unsigned_abs() as u32
+            } else {
+                0
+            };
+            let id = self.next_item_id;
+            self.next_item_id += 1;
+            self.queue.push(ActiveQueueItem {
+                id,
+                zone_id: z.id,
+                group_id: z.group_id,
+                state: QueueItemState::Pending,
+                total_secs: capped,
+                remaining_secs: capped,
+                elapsed_in_cycle_secs: 0,
+                soak_remaining_secs: 0,
+                master_lead_remaining_secs: lead,
+                cycle_soak: program.cycle_soak,
+                manual,
+                source: if manual {
+                    format!("manual:{}", program.name)
+                } else {
+                    format!("program:{}", program.name)
+                },
+                started_at: None,
+                accumulated_run_secs: 0,
+                accumulated_liters: 0.0,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    /// Stops a specific zone if currently queued/running, returning its completed run log if it ran.
+    pub fn stop_zone(&mut self, zone_id: ZoneId, now: DateTime<Utc>) -> Vec<RunLogEntry> {
+        let mut logs = Vec::new();
+        let mut kept = Vec::with_capacity(self.queue.len());
+        let zones = &self.zones;
+        for item in self.queue.drain(..) {
+            if item.zone_id == zone_id {
+                if let Some(log) = finalize_log(zones, &item, now) {
+                    logs.push(log);
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+        self.queue = kept;
+        logs
+    }
+
+    /// Skips the first running (or pending) queue item.
+    pub fn skip_current(&mut self, now: DateTime<Utc>) -> Option<RunLogEntry> {
+        let idx = self
+            .queue
+            .iter()
+            .position(|i| i.state == QueueItemState::Running)
+            .or_else(|| (!self.queue.is_empty()).then_some(0))?;
+        let removed = self.queue.remove(idx);
+        finalize_log(&self.zones, &removed, now)
+    }
+
+    /// Clears the entire queue and de-energizes all valves immediately (emergency stop).
+    pub fn emergency_stop_all(&mut self, now: DateTime<Utc>) -> Vec<RunLogEntry> {
+        let mut logs = Vec::new();
+        let zones = &self.zones;
+        for item in self.queue.drain(..) {
+            if let Some(log) = finalize_log(zones, &item, now) {
+                logs.push(log);
+            }
+        }
+        self.master_post_lag_secs = 0;
+        self.fuse_guard.clear_active();
+        logs
+    }
+
+    fn master_valve_ids(&self) -> Vec<ZoneId> {
+        self.zones
+            .values()
+            .filter(|z| z.enabled && matches!(z.role, ZoneRole::MasterValve | ZoneRole::PumpStart))
+            .map(|z| z.id)
+            .collect()
+    }
+
+    /// Advances the entire irrigation controller by `dt_secs` (typically 1 second).
+    pub fn tick(
+        &mut self,
+        now_utc: DateTime<Utc>,
+        now_mono: Instant,
+        weather: WeatherDecision,
+        sensors: SensorInputs,
+        dt_secs: u32,
+    ) -> TickOutcome {
+        let mut outcome = TickOutcome::default();
+        self.last_weather_decision = weather;
+        self.last_sensors = sensors;
+
+        // 1. Check scheduled program triggers
+        self.check_program_triggers(now_utc, weather, sensors);
+
+        // 2. If rain/soil sensor activates or rain delay is active, cancel non-manual items
+        //    whose zone does not ignore the rain sensor.
+        let rain_delay_active = matches!(self.rain_delay_until, Some(u) if now_utc < u);
+        if rain_delay_active || sensors.rain_detected || sensors.soil_wet {
+            let mut kept = Vec::with_capacity(self.queue.len());
+            let zones = &self.zones;
+            for item in self.queue.drain(..) {
+                let ignore_sensor = zones
+                    .get(&item.zone_id)
+                    .map(|z| z.ignore_rain_sensor)
+                    .unwrap_or(false);
+                if !item.manual && (rain_delay_active || !ignore_sensor) {
+                    if let Some(log) = finalize_log(zones, &item, now_utc) {
+                        outcome.completed_runs.push(log);
+                    }
+                } else {
+                    kept.push(item);
+                }
+            }
+            self.queue = kept;
+        }
+
+        // 3. Flow sensor burst / idle-leak check
+        if self.settings.sensors.flow_enabled {
+            let any_running = self
+                .queue
+                .iter()
+                .any(|i| i.state == QueueItemState::Running);
+            if any_running && sensors.flow_rate_lpm >= self.settings.sensors.burst_threshold_lpm {
+                let trip = SafetyTrip::FlowBurst {
+                    flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
+                };
+                warn!(%trip, "flow burst detected — triggering emergency all-off");
+                self.leak_alarm = true;
+                self.last_safety_trip = Some(trip.to_string());
+                outcome.safety_trips.push(trip);
+                outcome
+                    .completed_runs
+                    .extend(self.emergency_stop_all(now_utc));
+                return outcome;
+            } else if !any_running
+                && sensors.flow_rate_lpm >= self.settings.sensors.leak_threshold_lpm
+            {
+                let trip = SafetyTrip::FlowLeak {
+                    flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
+                };
+                if !self.leak_alarm {
+                    warn!(%trip, "idle flow leak detected while all valves closed");
+                    self.leak_alarm = true;
+                    self.last_safety_trip = Some(trip.to_string());
+                    outcome.safety_trips.push(trip);
+                }
+            }
+        }
+
+        // 4. If paused, keep queue intact but de-energize all valves
+        if self.paused {
+            self.fuse_guard.observe_active(&[], now_mono);
+            return outcome;
+        }
+
+        // 5. Advance soaking timers first
+        for item in &mut self.queue {
+            if item.state == QueueItemState::Soaking {
+                item.soak_remaining_secs = item.soak_remaining_secs.saturating_sub(dt_secs);
+                if item.soak_remaining_secs == 0 {
+                    item.state = QueueItemState::Pending;
+                }
+            }
+        }
+
+        // 6. Ensure at most one Running item per concurrency `group_id`
+        let mut active_groups: HashSet<u8> = self
+            .queue
+            .iter()
+            .filter(|i| i.state == QueueItemState::Running)
+            .map(|i| i.group_id)
+            .collect();
+
+        for item in &mut self.queue {
+            if item.state == QueueItemState::Pending && !active_groups.contains(&item.group_id) {
+                item.state = QueueItemState::Running;
+                if item.started_at.is_none() {
+                    item.started_at = Some(now_utc);
+                }
+                active_groups.insert(item.group_id);
+            }
+        }
+
+        // 7. Advance running items (accounting for master lead, cycle-and-soak, flow accumulation)
+        let running_count = self
+            .queue
+            .iter()
+            .filter(|i| i.state == QueueItemState::Running && i.master_lead_remaining_secs == 0)
+            .count()
+            .max(1) as f64;
+        let liters_per_running_zone =
+            (sensors.flow_rate_lpm / 60.0) * (dt_secs as f64) / running_count;
+
+        let mut completed_indices = Vec::new();
+        let mut max_post_lag: u32 = 0;
+
+        for (idx, item) in self.queue.iter_mut().enumerate() {
+            if item.state != QueueItemState::Running {
+                continue;
+            }
+            if item.master_lead_remaining_secs > 0 {
+                item.master_lead_remaining_secs =
+                    item.master_lead_remaining_secs.saturating_sub(dt_secs);
+                continue;
+            }
+
+            let step_dt = dt_secs.min(item.remaining_secs);
+            item.remaining_secs = item.remaining_secs.saturating_sub(step_dt);
+            item.accumulated_run_secs = item.accumulated_run_secs.saturating_add(step_dt);
+            item.elapsed_in_cycle_secs = item.elapsed_in_cycle_secs.saturating_add(step_dt);
+            item.accumulated_liters += liters_per_running_zone;
+
+            if item.remaining_secs == 0 {
+                completed_indices.push(idx);
+                if let Some(z) = self.zones.get(&item.zone_id) {
+                    if z.master_off_offset_secs > 0 {
+                        max_post_lag = max_post_lag.max(z.master_off_offset_secs as u32);
+                    }
+                }
+            } else if let Some(cs) = item.cycle_soak {
+                if cs.cycle_secs > 0 && item.elapsed_in_cycle_secs >= cs.cycle_secs {
+                    item.elapsed_in_cycle_secs = 0;
+                    if cs.soak_secs > 0 {
+                        item.state = QueueItemState::Soaking;
+                        item.soak_remaining_secs = cs.soak_secs;
+                    }
+                }
+            }
+        }
+
+        for idx in completed_indices.into_iter().rev() {
+            let finished = self.queue.remove(idx);
+            if let Some(log) = finalize_log(&self.zones, &finished, now_utc) {
+                outcome.completed_runs.push(log);
+            }
+        }
+
+        if max_post_lag > 0 {
+            self.master_post_lag_secs = self.master_post_lag_secs.max(max_post_lag);
+        }
+
+        // 8. Compute physical active zones (standard + master valve with lead/lag offsets)
+        let mut desired: Vec<ZoneId> = Vec::new();
+        let mut need_master = false;
+
+        for item in &self.queue {
+            if item.state != QueueItemState::Running {
+                continue;
+            }
+            let z = self.zones.get(&item.zone_id);
+            let master_on_off = z.map(|z| z.master_on_offset_secs).unwrap_or(0);
+            let master_off_off = z.map(|z| z.master_off_offset_secs).unwrap_or(0);
+
+            if item.master_lead_remaining_secs > 0 {
+                // Lead window: master valve opens before zone valve
+                need_master = true;
+            } else {
+                desired.push(item.zone_id);
+                let elapsed = item.total_secs.saturating_sub(item.remaining_secs);
+                let after_on_delay =
+                    master_on_off <= 0 || elapsed >= master_on_off.unsigned_abs() as u32;
+                let before_early_off = master_off_off >= 0
+                    || item.remaining_secs > master_off_off.unsigned_abs() as u32;
+                if after_on_delay && before_early_off {
+                    need_master = true;
+                }
+            }
+        }
+
+        if !need_master && self.master_post_lag_secs > 0 {
+            need_master = true;
+            self.master_post_lag_secs = self.master_post_lag_secs.saturating_sub(dt_secs);
+        }
+
+        if need_master {
+            desired.extend(self.master_valve_ids());
+        }
+
+        desired.sort();
+        desired.dedup();
+
+        // 9. Enforce independent hard per-zone max runtime fuse
+        self.fuse_guard.observe_active(&desired, now_mono);
+        let trips = self.fuse_guard.check_trips(now_mono);
+        if !trips.is_empty() {
+            for trip in &trips {
+                warn!(%trip, "hard runtime fuse tripped");
+                self.last_safety_trip = Some(trip.to_string());
+                if let SafetyTrip::MaxRuntimeExceeded { zone, .. } = trip {
+                    outcome
+                        .completed_runs
+                        .extend(self.stop_zone(*zone, now_utc));
+                    desired.retain(|z| z != zone);
+                }
+            }
+            outcome.safety_trips.extend(trips);
+            self.fuse_guard.observe_active(&desired, now_mono);
+        }
+
+        outcome.desired_active_zones = desired;
+        outcome
+    }
+
+    fn check_program_triggers(
+        &mut self,
+        now_utc: DateTime<Utc>,
+        weather: WeatherDecision,
+        sensors: SensorInputs,
+    ) {
+        if self.paused || matches!(self.rain_delay_until, Some(u) if now_utc < u) {
+            return;
+        }
+        if sensors.rain_detected || sensors.soil_wet {
+            return;
+        }
+
+        let local_dt =
+            now_utc + chrono::Duration::minutes(self.settings.timezone_offset_mins as i64);
+        let local_date = local_dt.date_naive();
+        let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+
+        // Prune stale marks from earlier dates
+        self.triggered_marks.retain(|&(_, d, _)| d == local_date);
+
+        let programs_clone = self.programs.clone();
+        for program in &programs_clone {
+            if !program.enabled || program.steps.is_empty() {
+                continue;
+            }
+            if !cadence_matches_date(&program.cadence, local_date) {
+                continue;
+            }
+            let Some(trigger_min) = resolve_start_minute(
+                &program.start,
+                local_date,
+                self.settings.weather.latitude,
+                self.settings.weather.longitude,
+                self.settings.timezone_offset_mins,
+            ) else {
+                continue;
+            };
+            if trigger_min != minute_of_day {
+                continue;
+            }
+            let mark = (program.id, local_date, trigger_min);
+            if self.triggered_marks.contains(&mark) {
+                continue;
+            }
+            self.triggered_marks.insert(mark);
+
+            if program.use_weather && weather.skip_reason().is_some() {
+                continue;
+            }
+            self.enqueue_program(program, weather.scale_pct(), false);
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        now_utc: DateTime<Utc>,
+        dry_run: bool,
+        active_zones: Vec<ZoneId>,
+    ) -> ControllerSnapshot {
+        let queue = self
+            .queue
+            .iter()
+            .map(|i| QueueItemSnapshot {
+                id: i.id,
+                zone_id: i.zone_id,
+                zone_name: self
+                    .zones
+                    .get(&i.zone_id)
+                    .map(|z| z.name.clone())
+                    .unwrap_or_else(|| format!("Zone {}", i.zone_id.0)),
+                group_id: i.group_id,
+                state: i.state,
+                remaining_secs: i.remaining_secs,
+                total_secs: i.total_secs,
+                soak_remaining_secs: i.soak_remaining_secs,
+                manual: i.manual,
+                source: i.source.clone(),
+            })
+            .collect();
+
+        ControllerSnapshot {
+            timestamp: now_utc,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            dry_run,
+            paused: self.paused,
+            rain_delay_until: self.rain_delay_until,
+            active_zones,
+            queue,
+            weather_scale_pct: self.last_weather_decision.scale_pct(),
+            weather_decision: self.last_weather_decision,
+            rain_sensor_active: self.last_sensors.rain_detected,
+            soil_wet: self.last_sensors.soil_wet,
+            flow_rate_lpm: self.last_sensors.flow_rate_lpm,
+            leak_alarm: self.leak_alarm,
+            last_safety_trip: self.last_safety_trip.clone(),
+        }
+    }
+}
+
+fn finalize_log(
+    zones: &HashMap<ZoneId, ZoneConfig>,
+    item: &ActiveQueueItem,
+    now: DateTime<Utc>,
+) -> Option<RunLogEntry> {
+    if item.accumulated_run_secs == 0 {
+        return None;
+    }
+    let zone_name = zones
+        .get(&item.zone_id)
+        .map(|z| z.name.clone())
+        .unwrap_or_else(|| format!("Zone {}", item.zone_id.0));
+    Some(RunLogEntry {
+        id: 0,
+        zone_id: item.zone_id,
+        zone_name,
+        started_at: item.started_at.unwrap_or(now),
+        ended_at: now,
+        duration_secs: item.accumulated_run_secs,
+        flow_liters: (item.accumulated_liters * 100.0).round() / 100.0,
+        source: item.source.clone(),
+    })
+}
+
+/// Evaluates whether a `ScheduleCadence` runs on `date`.
+pub fn cadence_matches_date(cadence: &ScheduleCadence, date: NaiveDate) -> bool {
+    match cadence {
+        ScheduleCadence::Weekly { days_mask } => {
+            let bit = 1u8 << date.weekday().num_days_from_monday();
+            (days_mask & bit) != 0
+        }
+        ScheduleCadence::Interval {
+            interval_days,
+            anchor_ymd,
+        } => {
+            if *interval_days == 0 {
+                return false;
+            }
+            let Ok(anchor) = NaiveDate::parse_from_str(anchor_ymd, "%Y-%m-%d") else {
+                return false;
+            };
+            let diff = (date - anchor).num_days();
+            diff >= 0 && (diff % (*interval_days as i64)) == 0
+        }
+        ScheduleCadence::OddDays => date.day() % 2 == 1,
+        ScheduleCadence::EvenDays => date.day() % 2 == 0,
+    }
+}
+
+/// Resolves a `StartTrigger` into a local minute-of-day (0..1440).
+pub fn resolve_start_minute(
+    start: &StartTrigger,
+    date: NaiveDate,
+    lat: f64,
+    lon: f64,
+    tz_offset_mins: i32,
+) -> Option<u16> {
+    match *start {
+        StartTrigger::FixedTime { hour, minute } => {
+            if hour < 24 && minute < 60 {
+                Some((hour as u16) * 60 + (minute as u16))
+            } else {
+                None
+            }
+        }
+        StartTrigger::SunriseOffset { offset_minutes } => {
+            let (sr, _) = sunrise_sunset_local_minutes(date, lat, lon, tz_offset_mins)?;
+            Some((sr as i32 + offset_minutes as i32).rem_euclid(1440) as u16)
+        }
+        StartTrigger::SunsetOffset { offset_minutes } => {
+            let (_, ss) = sunrise_sunset_local_minutes(date, lat, lon, tz_offset_mins)?;
+            Some((ss as i32 + offset_minutes as i32).rem_euclid(1440) as u16)
+        }
+    }
+}
+
+/// Generates a visual 7-day weather-adjusted schedule preview.
+pub fn preview_7_days(
+    start_date: NaiveDate,
+    zones: &[ZoneConfig],
+    programs: &[Program],
+    tz_offset_mins: i32,
+    policy: &WeatherPolicy,
+    forecasts: &[WeatherDayForecast],
+) -> Vec<DayPreview> {
+    let forecast_map: HashMap<NaiveDate, &WeatherDayForecast> =
+        forecasts.iter().map(|f| (f.date, f)).collect();
+    let zone_map: HashMap<ZoneId, &ZoneConfig> = zones.iter().map(|z| (z.id, z)).collect();
+
+    let mut days = Vec::with_capacity(7);
+    for offset in 0..7 {
+        let Some(date) = start_date.checked_add_days(chrono::Days::new(offset)) else {
+            continue;
+        };
+        let fc = forecast_map.get(&date).copied();
+        let weather_decision = if let Some(f) = fc {
+            evaluate_weather(
+                policy,
+                WeatherObservation {
+                    eto_mm: f.eto_mm,
+                    forecast_rain_24h_mm: f.rain_mm,
+                    temp_c: f.temp_min_c,
+                    temp_max_c: f.temp_max_c,
+                    wind_kph: f.wind_max_kph,
+                },
+            )
+        } else {
+            WeatherDecision::RunScaled { scale_pct: 100 }
+        };
+
+        let mut runs = Vec::new();
+        for prog in programs {
+            if !prog.enabled || !cadence_matches_date(&prog.cadence, date) {
+                continue;
+            }
+            let Some(start_min) = resolve_start_minute(
+                &prog.start,
+                date,
+                policy.latitude,
+                policy.longitude,
+                tz_offset_mins,
+            ) else {
+                continue;
+            };
+
+            let mut total_secs: u32 = 0;
+            let mut scaled_secs: u32 = 0;
+            let mut run_zones = Vec::new();
+            for step in &prog.steps {
+                let Some(z) = zone_map.get(&step.zone_id) else {
+                    continue;
+                };
+                if !z.enabled || z.role != ZoneRole::Standard {
+                    continue;
+                }
+                total_secs += step.duration_secs;
+                let pct = if !prog.use_weather || z.ignore_weather {
+                    100
+                } else {
+                    weather_decision.scale_pct()
+                };
+                scaled_secs += ((step.duration_secs as u64 * pct as u64) / 100) as u32;
+                run_zones.push(step.zone_id);
+            }
+
+            if run_zones.is_empty() {
+                continue;
+            }
+
+            let skipped = prog.use_weather && weather_decision.skip_reason().is_some();
+            runs.push(ScheduledRunPreview {
+                program_id: prog.id,
+                program_name: prog.name.clone(),
+                start_time_local: format!("{:02}:{:02}", start_min / 60, start_min % 60),
+                start_minute_of_day: start_min,
+                total_duration_secs: total_secs,
+                scaled_duration_secs: if skipped { 0 } else { scaled_secs },
+                skipped,
+                skip_reason: if skipped {
+                    weather_decision.skip_reason().map(str::to_string)
+                } else {
+                    None
+                },
+                zones: run_zones,
+            });
+        }
+        runs.sort_by_key(|r| r.start_minute_of_day);
+
+        days.push(DayPreview {
+            date,
+            weekday: date.format("%a").to_string(),
+            eto_mm: fc.map(|f| f.eto_mm),
+            rain_mm: fc.map(|f| f.rain_mm),
+            temp_max_c: fc.map(|f| f.temp_max_c),
+            temp_min_c: fc.map(|f| f.temp_min_c),
+            wind_max_kph: fc.map(|f| f.wind_max_kph),
+            weather_decision,
+            scale_pct: weather_decision.scale_pct(),
+            runs,
+        });
+    }
+    days
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ProgramStep;
+    use chrono::TimeZone;
+
+    #[test]
+    fn sequential_same_group_and_concurrent_different_groups() {
+        let mut z1 = ZoneConfig::default_for(1);
+        z1.group_id = 0;
+        let mut z2 = ZoneConfig::default_for(2);
+        z2.group_id = 0;
+        let mut z3 = ZoneConfig::default_for(3);
+        z3.group_id = 1;
+
+        let mut engine = IrrigationEngine::new(vec![z1, z2, z3], vec![], SystemSettings::default());
+        engine.enqueue_manual(ZoneId(1), 2);
+        engine.enqueue_manual(ZoneId(2), 2);
+        engine.enqueue_manual(ZoneId(3), 2);
+
+        let now = Utc::now();
+        let t0 = Instant::now();
+
+        // Tick 1: Zone 1 (group 0) and Zone 3 (group 1) run concurrently; Zone 2 waits for Zone 1.
+        let out1 = engine.tick(
+            now,
+            t0,
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(out1.desired_active_zones, vec![ZoneId(1), ZoneId(3)]);
+
+        // Tick 2: Zone 1 & Zone 3 finish; logs emitted.
+        let out2 = engine.tick(
+            now + chrono::Duration::seconds(1),
+            t0 + Duration::from_secs(1),
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(out2.completed_runs.len(), 2);
+
+        // Tick 3: Zone 2 starts now that group 0 is free.
+        let out3 = engine.tick(
+            now + chrono::Duration::seconds(2),
+            t0 + Duration::from_secs(2),
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(out3.desired_active_zones, vec![ZoneId(2)]);
+    }
+
+    #[test]
+    fn cycle_and_soak_alternates_zones_within_same_group() {
+        let z1 = ZoneConfig::default_for(1);
+        let z2 = ZoneConfig::default_for(2);
+        let prog = Program {
+            id: 1,
+            name: "Clay Slope".into(),
+            enabled: true,
+            cadence: ScheduleCadence::OddDays,
+            start: StartTrigger::FixedTime { hour: 6, minute: 0 },
+            cycle_soak: Some(CycleSoak {
+                cycle_secs: 2,
+                soak_secs: 2,
+            }),
+            use_weather: false,
+            steps: vec![
+                ProgramStep {
+                    zone_id: ZoneId(1),
+                    duration_secs: 4,
+                },
+                ProgramStep {
+                    zone_id: ZoneId(2),
+                    duration_secs: 2,
+                },
+            ],
+        };
+
+        let mut engine = IrrigationEngine::new(vec![z1, z2], vec![prog], SystemSettings::default());
+        engine.trigger_program_now(1, 100);
+
+        let now = Utc::now();
+        let t0 = Instant::now();
+        let o1 = engine.tick(
+            now,
+            t0,
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(o1.desired_active_zones, vec![ZoneId(1)]);
+
+        // After 2nd second, zone 1 enters soak; zone 2 can run on tick 3!
+        let _o2 = engine.tick(
+            now + chrono::Duration::seconds(1),
+            t0 + Duration::from_secs(1),
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        let o3 = engine.tick(
+            now + chrono::Duration::seconds(2),
+            t0 + Duration::from_secs(2),
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(o3.desired_active_zones, vec![ZoneId(2)]);
+    }
+
+    #[test]
+    fn master_valve_lead_offset_opens_master_before_zone() {
+        let mut z1 = ZoneConfig::default_for(1);
+        z1.master_on_offset_secs = -2; // open master 2s before zone
+        let mut mv = ZoneConfig::default_for(8);
+        mv.role = ZoneRole::MasterValve;
+
+        let mut engine = IrrigationEngine::new(vec![z1, mv], vec![], SystemSettings::default());
+        engine.enqueue_manual(ZoneId(1), 5);
+
+        let now = Utc::now();
+        let t0 = Instant::now();
+
+        // First tick: only master valve energized (lead countdown 2 -> 1)
+        let o1 = engine.tick(
+            now,
+            t0,
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(o1.desired_active_zones, vec![ZoneId(8)]);
+
+        // Second tick: lead finishes (1 -> 0)
+        let o2 = engine.tick(
+            now + chrono::Duration::seconds(1),
+            t0 + Duration::from_secs(1),
+            WeatherDecision::default(),
+            SensorInputs::default(),
+            1,
+        );
+        assert_eq!(o2.desired_active_zones, vec![ZoneId(1), ZoneId(8)]);
+    }
+
+    #[test]
+    fn cadence_weekly_interval_odd_even() {
+        // 2026-11-30 is Monday (bit 0)
+        let mon = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert!(cadence_matches_date(
+            &ScheduleCadence::Weekly {
+                days_mask: 0b0000_0001
+            },
+            mon
+        ));
+        assert!(!cadence_matches_date(
+            &ScheduleCadence::Weekly {
+                days_mask: 0b0000_0001
+            },
+            tue
+        ));
+        assert!(cadence_matches_date(&ScheduleCadence::EvenDays, mon));
+        assert!(cadence_matches_date(&ScheduleCadence::OddDays, tue));
+        assert!(cadence_matches_date(
+            &ScheduleCadence::Interval {
+                interval_days: 3,
+                anchor_ymd: "2026-11-27".into(),
+            },
+            mon
+        ));
+    }
+
+    #[test]
+    fn seven_day_preview_reflects_weather_skips_and_scaling() {
+        let z1 = ZoneConfig::default_for(1);
+        let prog = Program {
+            id: 1,
+            name: "Morning Lawn".into(),
+            enabled: true,
+            cadence: ScheduleCadence::Weekly {
+                days_mask: 0b111_1111,
+            },
+            start: StartTrigger::FixedTime { hour: 6, minute: 0 },
+            cycle_soak: None,
+            use_weather: true,
+            steps: vec![ProgramStep {
+                zone_id: ZoneId(1),
+                duration_secs: 600,
+            }],
+        };
+        let d0 = Utc
+            .with_ymd_and_hms(2026, 11, 29, 0, 0, 0)
+            .unwrap()
+            .date_naive();
+        let forecasts = vec![WeatherDayForecast {
+            date: d0,
+            eto_mm: 4.5,
+            rain_mm: 12.0,
+            temp_max_c: 22.0,
+            temp_min_c: 14.0,
+            wind_max_kph: 10.0,
+        }];
+        let preview = preview_7_days(d0, &[z1], &[prog], 0, &WeatherPolicy::default(), &forecasts);
+        assert_eq!(preview.len(), 7);
+        assert!(preview[0].runs[0].skipped);
+        assert_eq!(preview[1].runs[0].scaled_duration_secs, 600);
     }
 }

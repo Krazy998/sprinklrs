@@ -16,6 +16,10 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      # svelte-check currently declares peerDependency `typescript: "^5.0.0 || ^6.0.0"`
+      - dependency-name: "typescript"
+        versions: [">= 7.0.0"]
     labels:
       - "dependencies"
       - "frontend"

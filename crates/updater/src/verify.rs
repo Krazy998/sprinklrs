@@ -57,6 +57,8 @@ pub fn verify_artifact(
 
 #[cfg(test)]
 mod tests {
+    use ed25519_dalek::{Signer, SigningKey};
+
     use super::*;
     use crate::RELEASE_PUBLIC_KEY_HEX;
 
@@ -65,5 +67,32 @@ mod tests {
         let bytes = hex::decode(RELEASE_PUBLIC_KEY_HEX).expect("valid hex");
         let arr: [u8; 32] = bytes.try_into().expect("32-byte Ed25519 public key");
         VerifyingKey::from_bytes(&arr).expect("valid Ed25519 verifying key");
+    }
+
+    #[test]
+    fn verifies_valid_signature_and_rejects_tampering() {
+        let seed = [42u8; 32];
+        let signing_key = SigningKey::from_bytes(&seed);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+        let payload = b"sprinklrs-arm64-release-binary";
+        let sha = sha256_hex(payload);
+        let sig_hex = hex::encode(signing_key.sign(payload).to_bytes());
+
+        verify_artifact(payload, &sha, &sig_hex, &pub_hex).expect("valid artifact must verify");
+
+        // Tampered payload fails SHA-256
+        let tampered = b"sprinklrs-arm64-tampered-binary";
+        assert!(matches!(
+            verify_artifact(tampered, &sha, &sig_hex, &pub_hex),
+            Err(VerifyError::Sha256Mismatch { .. })
+        ));
+
+        // Tampered payload with updated SHA still fails Ed25519
+        let tampered_sha = sha256_hex(tampered);
+        assert!(matches!(
+            verify_artifact(tampered, &tampered_sha, &sig_hex, &pub_hex),
+            Err(VerifyError::Ed25519(_))
+        ));
     }
 }

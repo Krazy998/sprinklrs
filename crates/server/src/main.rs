@@ -1,19 +1,31 @@
 mod api;
 mod assets;
+mod auth;
 mod mqtt;
+mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use chrono::Utc;
 use clap::Parser;
+use sprinklrs_core::scheduler::{IrrigationEngine, SensorInputs};
 use sprinklrs_core::storage::Store;
+use sprinklrs_core::weather::{fetch_open_meteo, WeatherDecision};
+use sprinklrs_hardware::sensors::build_sensor_driver;
 use sprinklrs_hardware::simulator::DryRunDriver;
 use sprinklrs_hardware::{HardwareConfig, ValveDriver};
+use sprinklrs_updater::UpdateState;
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, RwLock};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+use crate::state::AppState;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,12 +49,10 @@ struct Cli {
     /// Number of 8-station 74HC595 OSPi boards (main board + chained expansion boards).
     #[arg(long, env = "SPRINKLRS_BOARDS", default_value_t = 1)]
     boards: usize,
-}
 
-pub struct AppState {
-    pub dry_run: bool,
-    pub driver: Mutex<Box<dyn ValveDriver>>,
-    pub store: Mutex<Store>,
+    /// Optional fine-grained read-only GitHub PAT for private repo release updates.
+    #[arg(long, env = "SPRINKLRS_GITHUB_TOKEN")]
+    github_token: Option<String>,
 }
 
 fn build_driver(dry_run: bool, config: HardwareConfig) -> anyhow::Result<Box<dyn ValveDriver>> {
@@ -63,6 +73,19 @@ fn build_driver(dry_run: bool, config: HardwareConfig) -> anyhow::Result<Box<dyn
         anyhow::bail!("OSPi GPIO driver requires Linux; pass --dry-run on this platform")
     }
 }
+
+/// Sends a lightweight `sd_notify` datagram when running under systemd (`Type=notify` / `WatchdogSec`).
+#[cfg(unix)]
+fn sd_notify(msg: &str) {
+    if let Ok(path) = std::env::var("NOTIFY_SOCKET") {
+        if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+            let _ = sock.send_to(msg.as_bytes(), path);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sd_notify(_msg: &str) {}
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -87,6 +110,106 @@ async fn shutdown_signal() {
     }
 }
 
+async fn run_engine_loop(state: Arc<AppState>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    let mut tick_count: u64 = 0;
+
+    loop {
+        interval.tick().await;
+        tick_count += 1;
+
+        let now_utc = Utc::now();
+        let now_mono = Instant::now();
+
+        let sensor_readings = state
+            .sensors
+            .lock()
+            .map(|mut s| s.poll(now_mono))
+            .unwrap_or_default();
+        let weather_decision = state
+            .weather_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|w| w.today_decision)
+            .unwrap_or_else(WeatherDecision::default);
+
+        let outcome = {
+            let mut engine = state.engine.lock().expect("engine mutex poisoned");
+            engine.tick(
+                now_utc,
+                now_mono,
+                weather_decision,
+                SensorInputs::from(sensor_readings),
+                1,
+            )
+        };
+
+        state.apply_desired_zones(&outcome.desired_active_zones);
+
+        if !outcome.completed_runs.is_empty() {
+            if let Ok(store) = state.store.lock() {
+                for run in &outcome.completed_runs {
+                    let _ = store.insert_run_log(run);
+                }
+            }
+        }
+
+        // Notify systemd watchdog every 10 seconds
+        if tick_count % 10 == 0 {
+            sd_notify("WATCHDOG=1");
+        }
+
+        // Check deferred binary swap once valves are idle
+        state.try_apply_deferred_update().await;
+
+        // Broadcast live snapshot every second while active/queued, or every 5s when idle
+        let has_activity = !outcome.desired_active_zones.is_empty()
+            || !outcome.completed_runs.is_empty()
+            || !outcome.safety_trips.is_empty();
+        if has_activity || tick_count % 5 == 0 {
+            state.broadcast_snapshot();
+        }
+    }
+}
+
+async fn run_weather_loop(state: Arc<AppState>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        interval.tick().await;
+        let policy = state
+            .engine
+            .lock()
+            .map(|e| e.settings().weather.clone())
+            .unwrap_or_default();
+        if !policy.enabled {
+            continue;
+        }
+        match fetch_open_meteo(&policy).await {
+            Ok(snap) => {
+                *state.weather_cache.write().await = Some(snap.clone());
+                if let Ok(store) = state.store.lock() {
+                    let _ = store.save_weather_cache(&snap);
+                }
+                state.broadcast_snapshot();
+            }
+            Err(err) => {
+                warn!(%err, "background Open-Meteo weather refresh failed (keeping cached forecast)");
+            }
+        }
+    }
+}
+
+async fn run_updater_loop(state: Arc<AppState>) {
+    // Wait briefly after boot before first remote GitHub check
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+    loop {
+        interval.tick().await;
+        let _ = api::perform_update_check(&state).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -107,12 +230,30 @@ async fn main() -> anyhow::Result<()> {
         num_boards: cli.boards.max(1),
         ..HardwareConfig::default()
     };
+    let zones = store.ensure_default_zones(hw_config.total_zones())?;
+    let programs = store.list_programs()?;
+    let settings = store.load_settings()?;
+    let cached_weather = store.load_weather_cache()?;
+
     let driver = build_driver(cli.dry_run, hw_config)?;
+    let sensors = build_sensor_driver(cli.dry_run, &settings.sensors);
+    let engine = IrrigationEngine::new(zones, programs, settings);
+    let (ws_tx, _) = broadcast::channel(64);
 
     let state = Arc::new(AppState {
         dry_run: cli.dry_run,
+        data_dir: cli.data_dir.clone(),
+        github_token: cli.github_token.clone(),
         driver: Mutex::new(driver),
+        sensors: Mutex::new(sensors),
+        engine: Mutex::new(engine),
         store: Mutex::new(store),
+        weather_cache: RwLock::new(cached_weather),
+        update_state: RwLock::new(UpdateState::Idle),
+        latest_release: RwLock::new(None),
+        staged_update: RwLock::new(None),
+        ws_tx,
+        mqtt_connected: AtomicBool::new(false),
     });
 
     info!(
@@ -126,10 +267,18 @@ async fn main() -> anyhow::Result<()> {
         "starting sprinklrs server"
     );
 
+    // Spawn background controller tasks
+    tokio::spawn(run_engine_loop(Arc::clone(&state)));
+    tokio::spawn(run_weather_loop(Arc::clone(&state)));
+    tokio::spawn(run_updater_loop(Arc::clone(&state)));
+    tokio::spawn(mqtt::run_mqtt_bridge(Arc::clone(&state)));
+
     let app = api::router(Arc::clone(&state));
     let listener = TcpListener::bind(cli.bind)
         .await
         .with_context(|| format!("failed to bind {}", cli.bind))?;
+
+    sd_notify("READY=1");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -138,9 +287,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Explicit fail-safe shutoff before process exit (in addition to `Drop` guard).
     warn!("shutdown signal received: de-energizing all valves");
-    if let Ok(mut drv) = state.driver.lock() {
-        let _ = drv.emergency_all_off();
-    }
+    state.emergency_all_off();
 
     Ok(())
 }
