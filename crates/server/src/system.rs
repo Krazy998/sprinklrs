@@ -188,10 +188,32 @@ fn bcm_to_physical_pin(bcm: u8) -> Option<u8> {
     }
 }
 
-fn format_tz_label(offset_mins: i32) -> String {
+fn read_system_timezone_name() -> Option<String> {
+    if let Some(tz) = read_trimmed("/etc/timezone") {
+        return Some(tz);
+    }
+    if let Ok(target) = fs::read_link("/etc/localtime") {
+        let path_str = target.to_string_lossy();
+        if let Some((_, zone)) = path_str.split_once("zoneinfo/") {
+            if !zone.is_empty() {
+                return Some(zone.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn format_tz_label(offset_mins: i32, use_system: bool) -> String {
     let sign = if offset_mins >= 0 { '+' } else { '-' };
     let abs = offset_mins.abs();
-    format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60)
+    let utc = format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60);
+    if use_system {
+        if let Some(iana) = read_system_timezone_name() {
+            return format!("{iana} ({utc} · System Auto)");
+        }
+        return format!("{utc} (System Auto)");
+    }
+    format!("{utc} (Manual Override)")
 }
 
 pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
@@ -218,7 +240,8 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
         .map(|r| *r)
         .unwrap_or_default();
 
-    let local_dt = now_utc + chrono::Duration::minutes(settings.timezone_offset_mins as i64);
+    let tz_offset = settings.effective_tz_offset_mins();
+    let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
     let db_path = state.data_dir.join("sprinklrs.db");
     let db_size_kb = fs::metadata(&db_path).ok().map(|m| m.len() / 1024);
 
@@ -383,8 +406,8 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
         datetime: DateTimeInfo {
             utc_iso: now_utc.to_rfc3339(),
             local_formatted: local_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
-            timezone_offset_mins: settings.timezone_offset_mins,
-            timezone_label: format_tz_label(settings.timezone_offset_mins),
+            timezone_offset_mins: tz_offset,
+            timezone_label: format_tz_label(tz_offset, settings.use_system_timezone),
             process_uptime_secs: state.started_at.elapsed().as_secs(),
             host_uptime_secs: read_host_uptime(),
         },

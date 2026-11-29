@@ -158,6 +158,7 @@ export interface SensorSettings {
 }
 
 export interface SystemSettings {
+  use_system_timezone: boolean;
   timezone_offset_mins: number;
   default_quick_run_mins: number;
   weather: WeatherPolicy;

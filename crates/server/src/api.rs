@@ -680,14 +680,14 @@ async fn schedule_preview(
 
     let weather = state.weather_cache.read().await.clone();
     let forecasts = weather.map(|w| w.daily).unwrap_or_default();
-    let local_today =
-        (Utc::now() + chrono::Duration::minutes(settings.timezone_offset_mins as i64)).date_naive();
+    let tz_offset = settings.effective_tz_offset_mins();
+    let local_today = (Utc::now() + chrono::Duration::minutes(tz_offset as i64)).date_naive();
 
     let days = preview_7_days(
         local_today,
         &zones,
         &programs,
-        settings.timezone_offset_mins,
+        tz_offset,
         &settings.weather,
         &forecasts,
     );
@@ -781,8 +781,14 @@ async fn update_settings(
 
 #[derive(Deserialize)]
 struct WeatherSettingsUpdate {
+    #[serde(default = "default_true")]
+    use_system_timezone: bool,
     timezone_offset_mins: i32,
     weather: WeatherPolicy,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 async fn update_weather_settings(
@@ -798,6 +804,7 @@ async fn update_weather_settings(
         let mut settings = store
             .load_settings()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.use_system_timezone = req.use_system_timezone;
         settings.timezone_offset_mins = req.timezone_offset_mins;
         settings.weather = req.weather;
         store

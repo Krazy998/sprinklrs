@@ -526,8 +526,8 @@ impl IrrigationEngine {
             return;
         }
 
-        let local_dt =
-            now_utc + chrono::Duration::minutes(self.settings.timezone_offset_mins as i64);
+        let tz_offset = self.settings.effective_tz_offset_mins();
+        let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
         let local_date = local_dt.date_naive();
         let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
 
@@ -547,7 +547,7 @@ impl IrrigationEngine {
                 local_date,
                 self.settings.weather.latitude,
                 self.settings.weather.longitude,
-                self.settings.timezone_offset_mins,
+                tz_offset,
             ) else {
                 continue;
             };
