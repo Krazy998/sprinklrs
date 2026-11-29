@@ -160,7 +160,7 @@ impl Store {
 
     // ---- Zones ----
 
-    /// Ensures `1..=total_zones` exist with sensible defaults on first boot.
+    /// Ensures `1..=total_zones` exist with sensible defaults and returns `1..=total_zones`.
     pub fn ensure_default_zones(
         &self,
         total_zones: usize,
@@ -185,16 +185,21 @@ impl Store {
                 ],
             )?;
         }
-        self.list_zones()
+        self.list_zones_up_to(total_zones)
     }
 
     pub fn list_zones(&self) -> Result<Vec<ZoneConfig>, StorageError> {
+        self.list_zones_up_to(usize::MAX)
+    }
+
+    pub fn list_zones_up_to(&self, max_zone_id: usize) -> Result<Vec<ZoneConfig>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, name, enabled, role, group_id, max_runtime_secs, \
              master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor \
-             FROM zones ORDER BY id ASC",
+             FROM zones WHERE id <= ?1 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let limit = max_zone_id.min(i64::MAX as usize) as i64;
+        let rows = stmt.query_map(params![limit], |r| {
             Ok(ZoneConfig {
                 id: ZoneId(r.get::<_, u16>(0)?),
                 name: r.get(1)?,

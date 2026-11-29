@@ -24,6 +24,18 @@ impl ValveDriver for DryRunDriver {
         self.shadow_state.len()
     }
 
+    fn resize_boards(&mut self, num_boards: usize) -> Result<(), HardwareError> {
+        let clamped = num_boards.clamp(1, 9);
+        let new_total = clamped * 8;
+        self.shadow_state.resize(new_total, false);
+        info!(
+            boards = clamped,
+            zones = new_total,
+            "[DRY-RUN] resized simulated station chain"
+        );
+        Ok(())
+    }
+
     fn apply_zones(&mut self, active: &[ZoneId]) -> Result<(), HardwareError> {
         let total = self.total_zones();
         let mut target = vec![false; total];

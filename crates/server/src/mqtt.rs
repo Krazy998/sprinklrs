@@ -581,11 +581,12 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                             let _ = client
                                 .subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce)
                                 .await;
+                            let total = state.total_zones();
                             let zones = state
                                 .store
                                 .lock()
                                 .ok()
-                                .and_then(|s| s.list_zones().ok())
+                                .and_then(|s| s.list_zones_up_to(total).ok())
                                 .unwrap_or_default();
                             if let Err(err) = publish_discovery(&client, &cfg, &zones).await {
                                 warn!(%err, "failed to publish MQTT discovery configs");
@@ -610,11 +611,12 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                 }
                 Ok(snap) = rx.recv() => {
                     if state.mqtt_connected.load(Ordering::Relaxed) {
+                        let total = state.total_zones();
                         let zones = state
                             .store
                             .lock()
                             .ok()
-                            .and_then(|s| s.list_zones().ok())
+                            .and_then(|s| s.list_zones_up_to(total).ok())
                             .unwrap_or_default();
                         let quick_mins = state.engine.lock().map(|e| e.settings().default_quick_run_mins).unwrap_or(10);
                         let upd = state.update_state.read().await.clone();

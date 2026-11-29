@@ -47,9 +47,10 @@ struct Cli {
     #[arg(long, env = "SPRINKLRS_DRY_RUN", default_value_t = false)]
     dry_run: bool,
 
-    /// Number of 8-station 74HC595 OSPi boards (main board + chained expansion boards).
-    #[arg(long, env = "SPRINKLRS_BOARDS", default_value_t = 1)]
-    boards: usize,
+    /// Optional override for number of 8-station 74HC595 OSPi boards (1..=9).
+    /// When omitted, uses the value saved in Settings (default: 1 board = 8 stations).
+    #[arg(long, env = "SPRINKLRS_BOARDS")]
+    boards: Option<usize>,
 
     /// Optional fine-grained read-only GitHub PAT for private repo release updates.
     #[arg(long, env = "SPRINKLRS_GITHUB_TOKEN")]
@@ -230,13 +231,18 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(&db_path)
         .with_context(|| format!("failed to open SQLite database at {}", db_path.display()))?;
 
+    let mut settings = store.load_settings()?;
+    if let Some(cli_boards) = cli.boards {
+        settings.num_boards = cli_boards.clamp(1, 9);
+        store.save_settings(&settings)?;
+    }
+    let num_boards = settings.num_boards.clamp(1, 9);
     let hw_config = HardwareConfig {
-        num_boards: cli.boards.max(1),
+        num_boards,
         ..HardwareConfig::default()
     };
     let zones = store.ensure_default_zones(hw_config.total_zones())?;
     let programs = store.list_programs()?;
-    let settings = store.load_settings()?;
     let cached_weather = store.load_weather_cache()?;
 
     let driver = build_driver(cli.dry_run, hw_config.clone())?;
@@ -248,7 +254,7 @@ async fn main() -> anyhow::Result<()> {
         started_at: Instant::now(),
         dry_run: cli.dry_run,
         data_dir: cli.data_dir.clone(),
-        hw_config,
+        hw_config: Mutex::new(hw_config),
         github_token: cli.github_token.clone(),
         driver: Mutex::new(driver),
         sensors: Mutex::new(sensors),
@@ -268,7 +274,7 @@ async fn main() -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         bind = %cli.bind,
         dry_run = cli.dry_run,
-        boards = cli.boards,
+        boards = num_boards,
         mqtt_prefix = mqtt::DEFAULT_DISCOVERY_PREFIX,
         mqtt_base_topic = mqtt::DEFAULT_BASE_TOPIC,
         updater_repo = sprinklrs_updater::GITHUB_REPO,
