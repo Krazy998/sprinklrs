@@ -1,0 +1,36 @@
+[Unit]
+Description=sprinklrs — Ultra-lightweight Rust OSPi Sprinkler Controller
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=sprinkler
+Group=sprinkler
+SupplementaryGroups=gpio
+WorkingDirectory=/var/lib/sprinklrs
+StateDirectory=sprinklrs
+StateDirectoryMode=0750
+EnvironmentFile=-/etc/sprinklrs/env
+ExecStart=/usr/local/bin/sprinklrs --data-dir /var/lib/sprinklrs --bind 0.0.0.0:8080
+Restart=on-failure
+RestartSec=3
+WatchdogSec=30
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sprinklrs /usr/local/bin
+DevicePolicy=closed
+DeviceAllow=/dev/gpiomem rw
+DeviceAllow=/dev/gpiochip0 rw
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=128M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

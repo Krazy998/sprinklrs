@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  frontend:
+    name: Build Frontend Bundle
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install & build frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: frontend
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            gcc_pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            cc_env: CC_aarch64_unknown_linux_gnu
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+          - target: armv7-unknown-linux-gnueabihf
+            gcc_pkg: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+            cc_env: CC_armv7_unknown_linux_gnueabihf
+            linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Install ARM cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.gcc_pkg }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binary
+        env:
+          CARGO_TERM_COLOR: always
+        run: |
+          export ${{ matrix.cc_env }}=${{ matrix.linker }}
+          export ${{ matrix.linker_env }}=${{ matrix.linker }}
+          cargo build --release --locked --bin sprinklrs --target ${{ matrix.target }}
+      - name: Stage binary artifact
+        run: |
+          mkdir -p release-artifacts
+          cp target/${{ matrix.target }}/release/sprinklrs release-artifacts/sprinklrs-${{ matrix.target }}
+          chmod +x release-artifacts/sprinklrs-${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: release-artifacts/
+          retention-days: 1
+
+  publish:
+    name: Sign & Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: release-artifacts
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install cryptography for Ed25519 signing
+        run: pip install cryptography
+      - name: Compute SHA-256 and Ed25519 signatures
+        env:
+          RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
+        run: |
+          if [ -z "$RELEASE_SIGNING_KEY_HEX" ]; then
+            echo "::error::RELEASE_SIGNING_KEY_HEX secret is not set. See docs/RELEASE_SIGNING.md."
+            exit 1
+          fi
+          python3 scripts/sign_release.py release-artifacts/sprinklrs-*
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/sprinklrs-*

@@ -1,0 +1,26 @@
+# Rust build outputs
+/target/
+
+# SQLite local databases & runtime state
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# Frontend dependencies & build artifacts (keep web/dist/.gitkeep for rust-embed)
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+
+# Secrets & signing keys — NEVER commit private keys or tokens
+*.key
+*.pem
+*.sec
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/
