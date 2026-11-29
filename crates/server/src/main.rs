@@ -217,6 +217,9 @@ async fn run_updater_loop(state: Arc<AppState>) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Install unified pure-Rust/ring crypto provider for rustls (shared by reqwest & MQTT TLS).
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

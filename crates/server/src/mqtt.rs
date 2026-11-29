@@ -5,15 +5,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use rumqttc::{
-    AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS, TlsConfiguration, Transport,
-};
+use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde_json::json;
 use sprinklrs_core::model::{ControllerSnapshot, MqttSettings, ZoneConfig, ZoneId, ZoneRole};
 use sprinklrs_updater::UpdateState;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
 use crate::state::AppState;
@@ -70,33 +74,90 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-fn configure_transport(opts: &mut MqttOptions, cfg: &MqttSettings) {
-    if !cfg.use_tls {
-        return;
-    }
-
+fn build_tls_client_config(cfg: &MqttSettings) -> Result<Arc<ClientConfig>, String> {
     if cfg.tls_insecure_skip_verify {
         let client_cfg = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth();
-        opts.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
-            Arc::new(client_cfg),
-        )));
-    } else if let Some(ca) = cfg
+        return Ok(Arc::new(client_cfg));
+    }
+
+    let mut roots = RootCertStore::empty();
+    if let Some(ca) = cfg
         .tls_ca_pem
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        opts.set_transport(Transport::tls_with_config(TlsConfiguration::Simple {
-            ca: ca.as_bytes().to_vec(),
-            alpn: None,
-            client_auth: None,
-        }));
+        let mut added = 0usize;
+        for cert in CertificateDer::pem_slice_iter(ca.as_bytes()) {
+            let der = cert.map_err(|e| format!("invalid CA PEM certificate: {e}"))?;
+            roots
+                .add(der)
+                .map_err(|e| format!("failed to add CA certificate: {e}"))?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err("custom CA PEM contains no valid CERTIFICATE blocks".into());
+        }
     } else {
-        opts.set_transport(Transport::tls_with_default_config());
+        let native = rustls_native_certs::load_native_certs();
+        for cert in native.certs {
+            let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            return Err("no system root CA certificates available for MQTT TLS".into());
+        }
     }
+
+    let client_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(client_cfg))
+}
+
+/// Starts a local loopback TCP-to-TLS bridge using patched `rustls 0.23` (`rustls-webpki 0.103+`),
+/// avoiding `rumqttc`'s legacy `use-rustls` feature which pins EOL `rustls-webpki 0.102`.
+async fn spawn_tls_tunnel(cfg: &MqttSettings) -> Result<(u16, JoinHandle<()>), String> {
+    let tls_cfg = build_tls_client_config(cfg)?;
+    let connector = TlsConnector::from(tls_cfg);
+    let server_name = ServerName::try_from(cfg.host.trim().to_string())
+        .map_err(|e| format!("invalid MQTT TLS server name `{}`: {e}", cfg.host))?;
+    let remote_addr = format!("{}:{}", cfg.host.trim(), cfg.port);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind local MQTT TLS tunnel: {e}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read local MQTT TLS tunnel address: {e}"))?
+        .port();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut local, _)) = listener.accept().await {
+            let connector = connector.clone();
+            let server_name = server_name.clone();
+            let remote_addr = remote_addr.clone();
+            tokio::spawn(async move {
+                match TcpStream::connect(&remote_addr).await {
+                    Ok(tcp) => match connector.connect(server_name, tcp).await {
+                        Ok(mut tls) => {
+                            let _ = tokio::io::copy_bidirectional(&mut local, &mut tls).await;
+                        }
+                        Err(err) => {
+                            warn!(%err, remote = %remote_addr, "MQTT TLS handshake failed");
+                        }
+                    },
+                    Err(err) => {
+                        warn!(%err, remote = %remote_addr, "MQTT TLS upstream TCP connect failed");
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((local_port, handle))
 }
 
 fn device_block() -> serde_json::Value {
@@ -536,7 +597,22 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
             continue;
         }
 
-        let mut opts = MqttOptions::new(&cfg.client_id, &cfg.host, cfg.port);
+        let (connect_host, connect_port, tls_handle) = if cfg.use_tls {
+            match spawn_tls_tunnel(&cfg).await {
+                Ok((local_port, handle)) => ("127.0.0.1".to_string(), local_port, Some(handle)),
+                Err(err) => {
+                    state.mqtt_connected.store(false, Ordering::Relaxed);
+                    *state.mqtt_last_error.write().await = Some(err.clone());
+                    warn!(%err, "failed to configure MQTT TLS; retrying in 10s");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            }
+        } else {
+            (cfg.host.clone(), cfg.port, None)
+        };
+
+        let mut opts = MqttOptions::new(&cfg.client_id, &connect_host, connect_port);
         opts.set_keep_alive(Duration::from_secs(30));
         opts.set_last_will(LastWill::new(
             format!("{}/availability", cfg.base_topic),
@@ -553,7 +629,6 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
             let pass = cfg.password.as_deref().unwrap_or("");
             opts.set_credentials(user, pass);
         }
-        configure_transport(&mut opts, &cfg);
 
         let (client, mut eventloop) = AsyncClient::new(opts, 64);
         let mut rx = state.ws_tx.subscribe();
@@ -645,6 +720,9 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
             }
         }
 
+        if let Some(h) = tls_handle {
+            h.abort();
+        }
         state.mqtt_connected.store(false, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
