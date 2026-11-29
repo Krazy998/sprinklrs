@@ -1,71 +1,186 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { apiFetch, connectStatusSocket } from './lib/api';
+  import type {
+    AnalyticsSummary,
+    ApiTokenRecord,
+    AuthStatus,
+    ControllerSnapshot,
+    DayPreview,
+    Program,
+    SystemSettings,
+    UpdaterStatus,
+    ZoneConfig,
+  } from './lib/types';
+  import AuthGate from './components/AuthGate.svelte';
+  import DashboardTab from './components/DashboardTab.svelte';
+  import ProgramsTab from './components/ProgramsTab.svelte';
+  import PreviewTab from './components/PreviewTab.svelte';
+  import AnalyticsTab from './components/AnalyticsTab.svelte';
+  import SettingsTab from './components/SettingsTab.svelte';
 
-  interface ControllerStatus {
-    timestamp: string;
-    dry_run: boolean;
-    paused: boolean;
-    rain_delay_until: string | null;
-    active_zones: number[];
-    weather_scale_pct: number;
+  type Tab = 'dashboard' | 'programs' | 'preview' | 'analytics' | 'settings';
+
+  let auth = $state<AuthStatus | null>(null);
+  let activeTab = $state<Tab>('dashboard');
+  let wsConnected = $state(false);
+
+  let snapshot = $state<ControllerSnapshot | null>(null);
+  let zones = $state<ZoneConfig[]>([]);
+  let programs = $state<Program[]>([]);
+  let preview = $state<DayPreview[]>([]);
+  let analytics = $state<AnalyticsSummary | null>(null);
+  let analyticsDays = $state(14);
+  let settings = $state<SystemSettings | null>(null);
+  let tokens = $state<ApiTokenRecord[]>([]);
+  let updater = $state<UpdaterStatus | null>(null);
+
+  let disconnectWs: (() => void) | null = null;
+
+  async function loadAllData() {
+    const [s, z, p, pr, an, cfg, tk, up] = await Promise.all([
+      apiFetch<ControllerSnapshot>('/api/status'),
+      apiFetch<ZoneConfig[]>('/api/zones'),
+      apiFetch<Program[]>('/api/programs'),
+      apiFetch<DayPreview[]>('/api/schedule/preview'),
+      apiFetch<AnalyticsSummary>(`/api/analytics?days=${analyticsDays}`),
+      apiFetch<SystemSettings>('/api/settings'),
+      apiFetch<ApiTokenRecord[]>('/api/auth/tokens'),
+      apiFetch<UpdaterStatus>('/api/updater'),
+    ]);
+    snapshot = s;
+    zones = z;
+    programs = p;
+    preview = pr;
+    analytics = an;
+    settings = cfg;
+    tokens = tk;
+    updater = up;
   }
 
-  let status = $state<ControllerStatus | null>(null);
-  let error = $state<string | null>(null);
+  function startRealtime() {
+    disconnectWs?.();
+    disconnectWs = connectStatusSocket(
+      (snap) => {
+        snapshot = snap;
+      },
+      (connected) => {
+        wsConnected = connected;
+      }
+    );
+  }
 
-  async function refreshStatus() {
-    try {
-      const res = await fetch('/api/status');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      status = await res.json();
-      error = null;
-    } catch (e) {
-      error = e instanceof Error ? e.message : 'Unable to reach controller';
-    }
+  async function onAuthenticated(status: AuthStatus) {
+    auth = status;
+    await loadAllData();
+    startRealtime();
+  }
+
+  async function logout() {
+    disconnectWs?.();
+    await apiFetch('/api/auth/logout', { method: 'POST' });
+    auth = await apiFetch<AuthStatus>('/api/auth/status');
+  }
+
+  async function emergencyStop() {
+    snapshot = await apiFetch<ControllerSnapshot>('/api/queue/emergency-stop', { method: 'POST' });
+  }
+
+  async function changeAnalyticsDays(d: number) {
+    analyticsDays = d;
+    analytics = await apiFetch<AnalyticsSummary>(`/api/analytics?days=${d}`);
   }
 
   onMount(() => {
-    refreshStatus();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    apiFetch<AuthStatus>('/api/auth/status').then(async (status) => {
+      auth = status;
+      if (status.authenticated) {
+        await loadAllData();
+        startRealtime();
+      }
+    });
+    return () => disconnectWs?.();
   });
 </script>
 
-<main class="mx-auto max-w-4xl px-4 py-8">
-  <header class="mb-8 flex items-center justify-between border-b border-slate-800 pb-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-emerald-400">sprinklrs</h1>
-      <p class="text-sm text-slate-400">Raspberry Pi OSPi Irrigation Controller</p>
-    </div>
-    {#if status?.dry_run}
-      <span class="rounded-full bg-amber-500/20 px-3 py-1 text-xs font-medium text-amber-300 ring-1 ring-amber-500/40">
-        Dry-Run Simulator
-      </span>
+{#if !auth}
+  <div class="flex min-h-screen items-center justify-center text-sm text-slate-400">
+    Connecting to sprinklrs...
+  </div>
+{:else if !auth.authenticated}
+  <AuthGate setupRequired={auth.setup_required} {onAuthenticated} />
+{:else}
+  <div class="mx-auto max-w-7xl px-4 py-6">
+    <header class="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+      <div class="flex items-center gap-3">
+        <div>
+          <h1 class="text-xl font-bold tracking-tight text-emerald-400">sprinklrs</h1>
+          <p class="text-xs text-slate-400">
+            v{snapshot?.version ?? '0.1.0'} · Signed in as {auth.username}
+          </p>
+        </div>
+        <span
+          class="rounded-full px-2.5 py-0.5 text-[11px] font-medium {wsConnected
+            ? 'bg-emerald-500/15 text-emerald-300'
+            : 'bg-slate-800 text-slate-400'}"
+        >
+          {wsConnected ? 'Live WS' : 'Reconnecting'}
+        </span>
+        {#if snapshot?.dry_run}
+          <span class="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
+            Dry-Run
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          onclick={emergencyStop}
+          class="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-bold tracking-wide text-white shadow hover:bg-rose-500"
+        >
+          EMERGENCY ALL-OFF
+        </button>
+        <button
+          onclick={logout}
+          class="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+        >
+          Logout
+        </button>
+      </div>
+    </header>
+
+    <nav class="mb-6 flex flex-wrap gap-1.5">
+      {#each [
+        ['dashboard', 'Dashboard'],
+        ['programs', 'Programs'],
+        ['preview', '7-Day Preview'],
+        ['analytics', 'Analytics'],
+        ['settings', 'Settings'],
+      ] as [id, label]}
+        <button
+          onclick={() => (activeTab = id as Tab)}
+          class="rounded-lg px-3.5 py-2 text-xs font-semibold transition {activeTab === id
+            ? 'bg-emerald-500 text-slate-950'
+            : 'border border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'}"
+        >
+          {label}
+        </button>
+      {/each}
+    </nav>
+
+    {#if activeTab === 'dashboard' && snapshot}
+      <DashboardTab {snapshot} {zones} onRefresh={loadAllData} />
+    {:else if activeTab === 'programs'}
+      <ProgramsTab {programs} {zones} onRefresh={loadAllData} />
+    {:else if activeTab === 'preview'}
+      <PreviewTab {preview} onRefresh={loadAllData} />
+    {:else if activeTab === 'analytics'}
+      <AnalyticsTab {analytics} days={analyticsDays} onChangeDays={changeAnalyticsDays} />
+    {:else if activeTab === 'settings' && settings}
+      <SettingsTab {zones} {settings} {tokens} {updater} onRefresh={loadAllData} />
     {/if}
-  </header>
-
-  {#if error}
-    <div class="rounded-lg border border-rose-500/40 bg-rose-950/40 p-4 text-sm text-rose-200">
-      Controller connection error: {error}
-    </div>
-  {:else if !status}
-    <p class="text-sm text-slate-400">Connecting to controller...</p>
-  {:else}
-    <section class="grid gap-4 sm:grid-cols-3">
-      <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-        <p class="text-xs uppercase tracking-wider text-slate-400">Active Zones</p>
-        <p class="mt-2 text-2xl font-semibold">
-          {status.active_zones.length === 0 ? 'Idle' : status.active_zones.join(', ')}
-        </p>
-      </div>
-
-      <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-        <p class="text-xs uppercase tracking-wider text-slate-400">Weather ETo Scale</p>
-        <p class="mt-2 text-2xl font-semibold text-sky-400">{status.weather_scale_pct}%</p>
-      </div>
-
-      <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-        <p class="text-xs uppercase tracking-wider text-slate-400">Queue State</p>
-        <p class="mt-2 text-2xl font-semibold">{status.paused ? 'Paused' : 'Ready'}</p>
-      </div>
-    </section>
-  {/if}
-</main>
+  </div>
+{/if}

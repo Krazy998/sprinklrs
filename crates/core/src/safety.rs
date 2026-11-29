@@ -12,16 +12,24 @@ pub enum SafetyTrip {
     FreezeGuard { temp_c_tenths: i16 },
     #[error("high wind guard active ({wind_kph} km/h)")]
     HighWindGuard { wind_kph: u16 },
-    #[error("flow leak or burst detected ({flow_lpm_tenths} tenths L/min)")]
-    FlowAnomaly { flow_lpm_tenths: u32 },
+    #[error("flow burst detected ({flow_lpm_tenths} tenths L/min) — emergency shutoff")]
+    FlowBurst { flow_lpm_tenths: u32 },
+    #[error("idle flow leak detected ({flow_lpm_tenths} tenths L/min while valves closed)")]
+    FlowLeak { flow_lpm_tenths: u32 },
 }
 
 /// Enforces hard per-zone maximum continuous runtime fuses independent of schedule logic.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RuntimeFuseGuard {
     active_since: HashMap<ZoneId, Instant>,
     max_runtime: HashMap<ZoneId, Duration>,
     default_max: Duration,
+}
+
+impl Default for RuntimeFuseGuard {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(3600))
+    }
 }
 
 impl RuntimeFuseGuard {
@@ -35,6 +43,10 @@ impl RuntimeFuseGuard {
 
     pub fn set_zone_limit(&mut self, zone: ZoneId, max_runtime: Duration) {
         self.max_runtime.insert(zone, max_runtime);
+    }
+
+    pub fn clear_active(&mut self) {
+        self.active_since.clear();
     }
 
     /// Synchronize active timestamps with the currently energized zones.

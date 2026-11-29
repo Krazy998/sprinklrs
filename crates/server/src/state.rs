@@ -1,0 +1,126 @@
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+
+use chrono::Utc;
+use sprinklrs_core::model::{ControllerSnapshot, ZoneId};
+use sprinklrs_core::scheduler::IrrigationEngine;
+use sprinklrs_core::storage::Store;
+use sprinklrs_core::weather::WeatherSnapshot;
+use sprinklrs_hardware::sensors::SensorDriver;
+use sprinklrs_hardware::ValveDriver;
+use sprinklrs_updater::{ReleaseInfo, UpdateState, UpdaterConfig};
+use tokio::sync::{broadcast, RwLock};
+use tracing::{error, info, warn};
+
+pub struct AppState {
+    pub dry_run: bool,
+    pub data_dir: PathBuf,
+    pub github_token: Option<String>,
+    pub driver: Mutex<Box<dyn ValveDriver>>,
+    pub sensors: Mutex<Box<dyn SensorDriver>>,
+    pub engine: Mutex<IrrigationEngine>,
+    pub store: Mutex<Store>,
+    pub weather_cache: RwLock<Option<WeatherSnapshot>>,
+    pub update_state: RwLock<UpdateState>,
+    pub latest_release: RwLock<Option<ReleaseInfo>>,
+    pub staged_update: RwLock<Option<(String, PathBuf)>>,
+    pub ws_tx: broadcast::Sender<ControllerSnapshot>,
+    pub mqtt_connected: AtomicBool,
+}
+
+impl AppState {
+    pub fn updater_config(&self) -> UpdaterConfig {
+        UpdaterConfig {
+            github_token: self.github_token.clone(),
+            ..UpdaterConfig::default()
+        }
+    }
+
+    pub fn current_snapshot(&self) -> ControllerSnapshot {
+        let active_zones = self
+            .driver
+            .lock()
+            .map(|drv| drv.active_zones())
+            .unwrap_or_default();
+        let engine = self.engine.lock().expect("engine mutex poisoned");
+        engine.snapshot(Utc::now(), self.dry_run, active_zones)
+    }
+
+    pub fn broadcast_snapshot(&self) {
+        let snap = self.current_snapshot();
+        let _ = self.ws_tx.send(snap);
+    }
+
+    pub fn apply_desired_zones(&self, desired: &[ZoneId]) {
+        if let Ok(mut drv) = self.driver.lock() {
+            let current = drv.active_zones();
+            if current != desired {
+                if let Err(err) = drv.apply_zones(desired) {
+                    error!(%err, ?desired, "failed to apply desired zones to hardware driver");
+                }
+            }
+        }
+    }
+
+    pub fn emergency_all_off(&self) {
+        let logs = {
+            let mut engine = self.engine.lock().expect("engine mutex poisoned");
+            engine.emergency_stop_all(Utc::now())
+        };
+        if let Ok(mut drv) = self.driver.lock() {
+            if let Err(err) = drv.emergency_all_off() {
+                error!(%err, "failed to execute hardware emergency_all_off");
+            }
+        }
+        if !logs.is_empty() {
+            if let Ok(store) = self.store.lock() {
+                for log in &logs {
+                    let _ = store.insert_run_log(log);
+                }
+            }
+        }
+        self.broadcast_snapshot();
+    }
+
+    /// Checks whether a verified staged update is waiting for valves to become idle,
+    /// and if all valves are idle, performs the atomic binary swap so systemd can restart cleanly.
+    pub async fn try_apply_deferred_update(&self) {
+        let active_count = self
+            .driver
+            .lock()
+            .map(|d| d.active_zones().len())
+            .unwrap_or(1);
+        if active_count > 0 {
+            return;
+        }
+
+        let staged = self.staged_update.write().await.take();
+        let Some((version, staged_path)) = staged else {
+            return;
+        };
+
+        let Ok(current_bin) = std::env::current_exe() else {
+            warn!("could not resolve current executable path for update swap");
+            return;
+        };
+
+        match sprinklrs_updater::swap::atomic_swap_binary(&current_bin, &staged_path, active_count)
+        {
+            Ok(backup) => {
+                info!(
+                    %version,
+                    backup = %backup.display(),
+                    "atomic binary swap completed while valves idle; ready for restart"
+                );
+                *self.update_state.write().await = UpdateState::ReadyToRestart { version };
+            }
+            Err(err) => {
+                error!(%err, "atomic binary swap failed");
+                *self.update_state.write().await = UpdateState::Failed {
+                    reason: err.to_string(),
+                };
+            }
+        }
+    }
+}

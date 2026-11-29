@@ -1,5 +1,7 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::weather::{WeatherDecision, WeatherPolicy};
 
 /// Unique 1-based zone index matching physical OSPi station numbering (1..=N).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -15,6 +17,24 @@ pub enum ZoneRole {
     PumpStart,
 }
 
+impl ZoneRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::MasterValve => "master_valve",
+            Self::PumpStart => "pump_start",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "master_valve" => Self::MasterValve,
+            "pump_start" => Self::PumpStart,
+            _ => Self::Standard,
+        }
+    }
+}
+
 /// Configuration for a single irrigation zone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoneConfig {
@@ -26,9 +46,32 @@ pub struct ZoneConfig {
     pub group_id: u8,
     /// Hard safety fuse: absolute maximum continuous runtime in seconds before forced shutoff.
     pub max_runtime_secs: u32,
-    /// Optional master valve lead/lag offsets in seconds.
+    /// Master valve lead/lag offsets in seconds (negative = open master before zone / close after zone).
     pub master_on_offset_secs: i16,
     pub master_off_offset_secs: i16,
+    /// Whether this zone ignores weather scaling/skips (e.g., greenhouse or potted drip).
+    #[serde(default)]
+    pub ignore_weather: bool,
+    /// Whether this zone ignores the physical rain/soil sensor.
+    #[serde(default)]
+    pub ignore_rain_sensor: bool,
+}
+
+impl ZoneConfig {
+    pub fn default_for(id: u16) -> Self {
+        Self {
+            id: ZoneId(id),
+            name: format!("Zone {id}"),
+            enabled: true,
+            role: ZoneRole::Standard,
+            group_id: 0,
+            max_runtime_secs: 3600,
+            master_on_offset_secs: 0,
+            master_off_offset_secs: 0,
+            ignore_weather: false,
+            ignore_rain_sensor: false,
+        }
+    }
 }
 
 /// Recurrence cadence for a watering program.
@@ -36,20 +79,19 @@ pub struct ZoneConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScheduleCadence {
     /// Bitmask of days (Mon=bit 0 .. Sun=bit 6).
-    Weekly {
-        days_mask: u8,
-    },
-    /// Repeat every `interval_days` starting from an anchor date.
+    Weekly { days_mask: u8 },
+    /// Repeat every `interval_days` starting from an anchor date (YYYY-MM-DD).
     Interval {
         interval_days: u16,
         anchor_ymd: String,
     },
-    /// Odd or even calendar days.
+    /// Odd calendar days (1, 3, 5, ..., 31).
     OddDays,
+    /// Even calendar days (2, 4, 6, ..., 30).
     EvenDays,
 }
 
-/// Trigger reference for a program's start time.
+/// Trigger reference for a program's start time (in local controller time).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StartTrigger {
@@ -65,6 +107,13 @@ pub struct CycleSoak {
     pub soak_secs: u32,
 }
 
+/// Single step in a program.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStep {
+    pub zone_id: ZoneId,
+    pub duration_secs: u32,
+}
+
 /// A scheduled irrigation program.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Program {
@@ -74,17 +123,213 @@ pub struct Program {
     pub cadence: ScheduleCadence,
     pub start: StartTrigger,
     pub cycle_soak: Option<CycleSoak>,
-    /// Ordered list of (zone, base duration in seconds before weather scaling).
-    pub steps: Vec<(ZoneId, u32)>,
+    #[serde(default = "default_true")]
+    pub use_weather: bool,
+    pub steps: Vec<ProgramStep>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// MQTT / Home Assistant Auto-Discovery configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MqttSettings {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub discovery_prefix: String,
+    pub base_topic: String,
+    pub client_id: String,
+}
+
+impl Default for MqttSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: "127.0.0.1".to_string(),
+            port: 1883,
+            username: None,
+            password: None,
+            discovery_prefix: "homeassistant".to_string(),
+            base_topic: "sprinklrs".to_string(),
+            client_id: "sprinklrs-pi".to_string(),
+        }
+    }
+}
+
+/// Physical GPIO sensor settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SensorSettings {
+    pub rain_enabled: bool,
+    pub rain_gpio_pin: u8,
+    pub rain_active_low: bool,
+    pub rain_debounce_ms: u64,
+    pub soil_enabled: bool,
+    pub soil_gpio_pin: u8,
+    pub soil_active_low: bool,
+    pub soil_debounce_ms: u64,
+    pub flow_enabled: bool,
+    pub flow_gpio_pin: u8,
+    pub flow_pulses_per_liter: f64,
+    pub leak_threshold_lpm: f64,
+    pub burst_threshold_lpm: f64,
+}
+
+impl Default for SensorSettings {
+    fn default() -> Self {
+        Self {
+            rain_enabled: false,
+            rain_gpio_pin: 14,
+            rain_active_low: true,
+            rain_debounce_ms: 2000,
+            soil_enabled: false,
+            soil_gpio_pin: 15,
+            soil_active_low: true,
+            soil_debounce_ms: 5000,
+            flow_enabled: false,
+            flow_gpio_pin: 23,
+            flow_pulses_per_liter: 450.0,
+            leak_threshold_lpm: 0.5,
+            burst_threshold_lpm: 60.0,
+        }
+    }
+}
+
+/// Global controller settings stored in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemSettings {
+    /// Local UTC offset in minutes (e.g., +600 for AEST, -300 for EST).
+    pub timezone_offset_mins: i32,
+    pub default_quick_run_mins: u16,
+    pub weather: WeatherPolicy,
+    pub mqtt: MqttSettings,
+    pub sensors: SensorSettings,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            timezone_offset_mins: 0,
+            default_quick_run_mins: 10,
+            weather: WeatherPolicy::default(),
+            mqtt: MqttSettings::default(),
+            sensors: SensorSettings::default(),
+        }
+    }
+}
+
+/// Historical watering run record stored in SQLite `run_log`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunLogEntry {
+    pub id: i64,
+    pub zone_id: ZoneId,
+    pub zone_name: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub duration_secs: u32,
+    pub flow_liters: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyAnalytics {
+    pub date: String,
+    pub total_duration_secs: u64,
+    pub total_liters: f64,
+    pub runs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZoneAnalytics {
+    pub zone_id: ZoneId,
+    pub zone_name: String,
+    pub total_duration_secs: u64,
+    pub total_liters: f64,
+    pub runs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticsSummary {
+    pub days: u32,
+    pub total_duration_secs: u64,
+    pub total_liters: f64,
+    pub total_runs: u64,
+    pub daily: Vec<DailyAnalytics>,
+    pub by_zone: Vec<ZoneAnalytics>,
+    pub recent_runs: Vec<RunLogEntry>,
+}
+
+/// Lifecycle state of an item in the run queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueItemState {
+    Pending,
+    Running,
+    Soaking,
+}
+
+/// Live snapshot of a single queued/active run item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueItemSnapshot {
+    pub id: u64,
+    pub zone_id: ZoneId,
+    pub zone_name: String,
+    pub group_id: u8,
+    pub state: QueueItemState,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub soak_remaining_secs: u32,
+    pub manual: bool,
+    pub source: String,
 }
 
 /// Live snapshot of the controller exposed via REST, WebSocket, and MQTT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerSnapshot {
     pub timestamp: DateTime<Utc>,
+    pub version: String,
     pub dry_run: bool,
     pub paused: bool,
     pub rain_delay_until: Option<DateTime<Utc>>,
     pub active_zones: Vec<ZoneId>,
+    pub queue: Vec<QueueItemSnapshot>,
     pub weather_scale_pct: u16,
+    pub weather_decision: WeatherDecision,
+    pub rain_sensor_active: bool,
+    pub soil_wet: bool,
+    pub flow_rate_lpm: f64,
+    pub leak_alarm: bool,
+    pub last_safety_trip: Option<String>,
+}
+
+/// A single projected program run inside the 7-day preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledRunPreview {
+    pub program_id: u32,
+    pub program_name: String,
+    pub start_time_local: String,
+    pub start_minute_of_day: u16,
+    pub total_duration_secs: u32,
+    pub scaled_duration_secs: u32,
+    pub skipped: bool,
+    pub skip_reason: Option<String>,
+    pub zones: Vec<ZoneId>,
+}
+
+/// One calendar day in the 7-day weather-adjusted schedule preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DayPreview {
+    pub date: NaiveDate,
+    pub weekday: String,
+    pub eto_mm: Option<f64>,
+    pub rain_mm: Option<f64>,
+    pub temp_max_c: Option<f64>,
+    pub temp_min_c: Option<f64>,
+    pub wind_max_kph: Option<f64>,
+    pub weather_decision: WeatherDecision,
+    pub scale_pct: u16,
+    pub runs: Vec<ScheduledRunPreview>,
 }

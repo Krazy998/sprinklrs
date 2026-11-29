@@ -4,6 +4,7 @@
 //! verifies SHA-256 and an Ed25519 signature against a baked-in public key, defers restarts
 //! while any valve is active, and performs atomic binary swap with rollback support.
 
+pub mod github;
 pub mod swap;
 pub mod verify;
 
@@ -42,9 +43,10 @@ impl Default for UpdaterConfig {
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub html_url: String,
-    pub asset_url: String,
-    pub sha256_hex: String,
-    pub signature_hex: String,
+    pub notes: String,
+    pub binary_asset_api_url: String,
+    pub sha256_asset_api_url: String,
+    pub sig_asset_api_url: String,
 }
 
 /// Lifecycle state of the updater (mirrored to UI and Home Assistant `update` entity).
@@ -53,8 +55,24 @@ pub struct ReleaseInfo {
 pub enum UpdateState {
     Idle,
     Checking,
-    Available { version: String },
-    DeferredValvesActive { version: String },
-    ReadyToRestart { version: String },
-    Failed { reason: String },
+    UpToDate {
+        current: String,
+    },
+    Available {
+        current: String,
+        latest: String,
+        html_url: String,
+    },
+    Downloading {
+        version: String,
+    },
+    DeferredValvesActive {
+        version: String,
+    },
+    ReadyToRestart {
+        version: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
