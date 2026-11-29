@@ -1244,7 +1244,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.2",
  "thiserror",
 ]
 
