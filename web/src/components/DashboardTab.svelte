@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
   import type { ControllerSnapshot, ZoneConfig } from '../lib/types';
+  import HelpTip from './HelpTip.svelte';
 
   interface Props {
     snapshot: ControllerSnapshot;
@@ -66,7 +67,10 @@
     </div>
 
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-      <p class="text-xs uppercase tracking-wider text-slate-400">Weather ETo Scale</p>
+      <p class="text-xs uppercase tracking-wider text-slate-400">
+        Weather ETo Scale
+        <HelpTip text="Today's automatic watering percentage computed from Open-Meteo FAO-56 evapotranspiration (ETo) and active weather guards (pre-rain, freeze, wind, heatwave)." />
+      </p>
       <p class="mt-1 text-2xl font-bold text-sky-400">{snapshot.weather_scale_pct}%</p>
       <p class="mt-1 text-xs text-slate-400">{snapshot.weather_decision.type.replaceAll('_', ' ')}</p>
     </div>
@@ -111,7 +115,11 @@
         Skip Current
       </button>
       <div class="ml-2 flex items-center gap-1.5 text-xs text-slate-400">
-        <span>Rain Delay:</span>
+        <span>
+          Rain Delay
+          <HelpTip text="Temporarily inhibits all scheduled programs for the selected duration. Manual quick-runs from the Dashboard still work." />
+          :
+        </span>
         {#each [0, 24, 48, 72] as hrs}
           <button
             onclick={() =>

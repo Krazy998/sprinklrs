@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
   import type { MqttSettings, SystemInfoResponse, SystemSettings, ZoneConfig } from '../lib/types';
+  import HelpTip from './HelpTip.svelte';
 
   interface Props {
     zones: ZoneConfig[];
@@ -11,10 +12,59 @@
 
   let { zones, settings, systemInfo, onRefresh }: Props = $props();
 
+  const FALLBACK_TIMEZONES = [
+    'UTC',
+    'Australia/Sydney',
+    'Australia/Melbourne',
+    'Australia/Brisbane',
+    'Australia/Adelaide',
+    'Australia/Perth',
+    'Pacific/Auckland',
+    'America/New_York',
+    'America/Chicago',
+    'America/Denver',
+    'America/Los_Angeles',
+    'Europe/London',
+    'Europe/Berlin',
+    'Europe/Paris',
+    'Asia/Tokyo',
+    'Asia/Singapore',
+  ];
+
+  function getAllTimezones(): string[] {
+    try {
+      const intl = Intl as typeof Intl & { supportedValuesOf?: (key: string) => string[] };
+      if (typeof intl.supportedValuesOf === 'function') {
+        const list = intl.supportedValuesOf('timeZone');
+        if (list.length > 0) return ['UTC', ...list.filter((tz) => tz !== 'UTC')];
+      }
+    } catch {
+      // fallback below
+    }
+    return FALLBACK_TIMEZONES;
+  }
+
+  function formatTzOption(tz: string): string {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: tz,
+        timeZoneName: 'shortOffset',
+      }).formatToParts(new Date());
+      const offset = parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
+      return offset ? `${tz} (${offset.replace('GMT', 'UTC')})` : tz;
+    } catch {
+      return tz;
+    }
+  }
+
+  const timezoneOptions = getAllTimezones().map((tz) => ({
+    value: tz,
+    label: formatTzOption(tz),
+  }));
+
   let draftZones = $derived<ZoneConfig[]>(structuredClone($state.snapshot(zones)));
   let draftWeather = $derived(structuredClone($state.snapshot(settings.weather)));
-  let draftUseSystemTz = $derived(settings.use_system_timezone);
-  let draftTimezoneOffset = $derived(settings.timezone_offset_mins);
+  let draftTimezone = $derived<string>(settings.timezone ?? '');
   let draftMqtt = $derived<MqttSettings>(structuredClone($state.snapshot(settings.mqtt)));
 
   let showMqttPassword = $state(false);
@@ -45,8 +95,7 @@
       await apiFetch('/api/settings/weather', {
         method: 'PUT',
         body: JSON.stringify({
-          use_system_timezone: draftUseSystemTz,
-          timezone_offset_mins: draftTimezoneOffset,
+          timezone: draftTimezone ? draftTimezone : null,
           weather: draftWeather,
         }),
       });
@@ -100,7 +149,9 @@
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="text-base font-semibold">Zones & Hard Safety Fuses</h2>
-        <p class="text-xs text-slate-400">Edit multiple zones below and save all changes at once</p>
+        <p class="text-xs text-slate-400">
+          Edit multiple zones below and save all changes at once. Hover any <span class="font-semibold text-slate-300">?</span> for details.
+        </p>
       </div>
       {#if zonesNotice}
         <span class="rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300">
@@ -115,11 +166,26 @@
           <tr>
             <th class="py-2">ID</th>
             <th class="py-2">Name</th>
-            <th class="py-2">Role</th>
-            <th class="py-2">Group</th>
-            <th class="py-2">Max Fuse (s)</th>
-            <th class="py-2">Master On/Off (s)</th>
-            <th class="py-2">Enabled</th>
+            <th class="py-2">
+              Role
+              <HelpTip text="Standard: normal irrigation solenoid. Master Valve: opens automatically whenever any standard zone runs. Pump Start: energizes a pump relay while watering." />
+            </th>
+            <th class="py-2">
+              Group
+              <HelpTip text="Concurrency group (0–15). Zones in the same group run one at a time (sequentially). Zones in different groups can run simultaneously (concurrently) if your water supply has enough pressure." />
+            </th>
+            <th class="py-2">
+              Max Fuse (s)
+              <HelpTip text="Hard per-zone safety cutoff in seconds. Independent of schedules, the controller forcibly shuts off this valve if it ever runs continuously past this limit — preventing flooded yards or stuck-on runs. Example: 3600 = 1 hour." />
+            </th>
+            <th class="py-2">
+              Master On/Off (s)
+              <HelpTip text="Lead/lag timing for the Master Valve or Pump Start. Negative On (e.g. -5) opens the master valve 5s BEFORE this zone. Negative Off (e.g. -5) closes the master valve 5s BEFORE this zone finishes to relieve line pressure; positive Off keeps it open after." />
+            </th>
+            <th class="py-2">
+              Enabled
+              <HelpTip text="Uncheck to hide unused stations from the Dashboard and block any manual or scheduled watering on that output." />
+            </th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-800/70">
@@ -168,7 +234,7 @@
                     min={-120}
                     max={120}
                     bind:value={z.master_on_offset_secs}
-                    title="Master valve on offset (seconds)"
+                    aria-label="Master valve on offset seconds"
                     class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
                   />
                   <span class="text-slate-500">/</span>
@@ -177,7 +243,7 @@
                     min={-120}
                     max={120}
                     bind:value={z.master_off_offset_secs}
-                    title="Master valve off offset (seconds)"
+                    aria-label="Master valve off offset seconds"
                     class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
                   />
                 </div>
@@ -203,69 +269,99 @@
 
   <!-- Separate Weather & Home Assistant MQTT Settings Cards -->
   <section class="grid gap-6 lg:grid-cols-2">
-    <!-- Weather Settings -->
+    <!-- Weather & Timezone Settings -->
     <div class="flex flex-col justify-between space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
       <div class="space-y-3">
         <div class="flex items-center justify-between">
-          <h2 class="text-base font-semibold">Open-Meteo Smart Weather</h2>
+          <h2 class="text-base font-semibold">Open-Meteo Smart Weather & Timezone</h2>
           {#if weatherNotice}
             <span class="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
               {weatherNotice}
             </span>
           {/if}
         </div>
+
         <label class="flex items-center gap-2">
-          <input type="checkbox" bind:checked={draftWeather.enabled} /> Enable Predictive ETo Scaling & Guards
+          <input type="checkbox" bind:checked={draftWeather.enabled} />
+          <span>Enable Predictive ETo Scaling & Guards</span>
+          <HelpTip text="Fetches free hourly/daily forecasts from Open-Meteo (no API key required) to scale watering durations by evapotranspiration (ETo) and skip watering before rain, freeze, or high winds." />
         </label>
+
         <div class="grid grid-cols-2 gap-3">
           <label>
-            <span class="text-slate-400">Latitude</span>
+            <span class="text-slate-400">
+              Latitude
+              <HelpTip text="Your property latitude in decimal degrees (negative for Southern Hemisphere, e.g. -33.8688 for Sydney). Used for local forecasts and sunrise/sunset triggers." />
+            </span>
             <input type="number" step="0.0001" bind:value={draftWeather.latitude} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Longitude</span>
+            <span class="text-slate-400">
+              Longitude
+              <HelpTip text="Your property longitude in decimal degrees (negative for West, positive for East, e.g. 151.2093 for Sydney)." />
+            </span>
             <input type="number" step="0.0001" bind:value={draftWeather.longitude} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Baseline ETo (mm/day)</span>
+            <span class="text-slate-400">
+              Baseline ETo (mm/day)
+              <HelpTip text="Reference daily FAO-56 evapotranspiration that equals 100% watering. Higher forecasted ETo scales runs above 100%; cooler/cloudier days scale runs down automatically." />
+            </span>
             <input type="number" step="0.1" bind:value={draftWeather.baseline_eto_mm} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Pre-Rain Skip (mm)</span>
+            <span class="text-slate-400">
+              Pre-Rain Skip (mm)
+              <HelpTip text="Skips scheduled watering when Open-Meteo forecasts at least this many millimeters of rain over the next 24 hours." />
+            </span>
             <input type="number" step="0.5" bind:value={draftWeather.pre_rain_skip_mm} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Freeze Guard (°C)</span>
+            <span class="text-slate-400">
+              Freeze Guard (°C)
+              <HelpTip text="Automatically skips scheduled runs if temperature drops to or below this threshold, preventing ice slicks and frozen pipes." />
+            </span>
             <input type="number" step="0.5" bind:value={draftWeather.freeze_guard_c} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Wind Guard (km/h)</span>
+            <span class="text-slate-400">
+              Wind Guard (km/h)
+              <HelpTip text="Skips scheduled watering when wind speed meets or exceeds this cutoff to avoid spray drift and wasted water." />
+            </span>
             <input type="number" step="1" bind:value={draftWeather.wind_guard_kph} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Heatwave Temp (°C)</span>
+            <span class="text-slate-400">
+              Heatwave Temp (°C)
+              <HelpTip text="When forecasted daily high temperature reaches or exceeds this threshold, the Heatwave Boost percentage is added to watering duration." />
+            </span>
             <input type="number" step="0.5" bind:value={draftWeather.heatwave_temp_c} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Heatwave Boost (%)</span>
+            <span class="text-slate-400">
+              Heatwave Boost (%)
+              <HelpTip text="Extra watering percentage added during heatwaves (e.g. +20% on top of ETo scaling, capped at max scale)." />
+            </span>
             <input type="number" step="5" bind:value={draftWeather.heatwave_boost_pct} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
-          <div class="col-span-2 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-            <label class="flex items-center gap-2 font-medium text-slate-200">
-              <input type="checkbox" bind:checked={draftUseSystemTz} />
-              Use Host System Timezone (automatic DST)
-            </label>
-            {#if draftUseSystemTz}
-              <p class="text-[11px] text-slate-400">
-                Active: <span class="font-mono text-emerald-300">{systemInfo?.datetime.timezone_label ?? 'System Auto'}</span>
-              </p>
-            {:else}
-              <label class="block">
-                <span class="text-slate-400">Manual UTC Offset (minutes, e.g. 600 = UTC+10:00)</span>
-                <input type="number" step="30" bind:value={draftTimezoneOffset} class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5" />
-              </label>
-            {/if}
-          </div>
+
+          <label class="col-span-2">
+            <span class="text-slate-400">
+              Controller Timezone
+              <HelpTip text="Choose 'Auto' to follow your Raspberry Pi's OS timezone (with automatic Daylight Saving Time), or select any IANA timezone directly — both handle DST automatically." />
+            </span>
+            <select
+              bind:value={draftTimezone}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100"
+            >
+              <option value="">
+                Auto — Host System Timezone ({systemInfo?.datetime.timezone_label ?? 'System Auto'})
+              </option>
+              {#each timezoneOptions as tz}
+                <option value={tz.value}>{tz.label}</option>
+              {/each}
+            </select>
+          </label>
         </div>
       </div>
 
@@ -306,16 +402,24 @@
         {/if}
 
         <label class="flex items-center gap-2">
-          <input type="checkbox" bind:checked={draftMqtt.enabled} /> Enable Home Assistant MQTT Bridge
+          <input type="checkbox" bind:checked={draftMqtt.enabled} />
+          <span>Enable Home Assistant MQTT Bridge</span>
+          <HelpTip text="Publishes native Home Assistant valve, switch, button, number, sensor, binary_sensor, and update entities automatically with LWT online/offline availability." />
         </label>
 
         <div class="grid grid-cols-2 gap-3">
           <label>
-            <span class="text-slate-400">Broker Host</span>
+            <span class="text-slate-400">
+              Broker Host
+              <HelpTip text="IP address or hostname of your MQTT broker (e.g. homeassistant.local or 192.168.1.50)." />
+            </span>
             <input type="text" bind:value={draftMqtt.host} placeholder="homeassistant.local" class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Port</span>
+            <span class="text-slate-400">
+              Port
+              <HelpTip text="MQTT broker TCP port: typically 1883 for plain MQTT or 8883 for TLS-encrypted MQTTS." />
+            </span>
             <input type="number" min={1} max={65535} bind:value={draftMqtt.port} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
@@ -354,15 +458,24 @@
             />
           </label>
           <label>
-            <span class="text-slate-400">Discovery Prefix</span>
+            <span class="text-slate-400">
+              Discovery Prefix
+              <HelpTip text="Home Assistant's MQTT discovery topic prefix. Almost always 'homeassistant' unless customized in HA configuration." />
+            </span>
             <input type="text" bind:value={draftMqtt.discovery_prefix} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
-            <span class="text-slate-400">Base Topic</span>
+            <span class="text-slate-400">
+              Base Topic
+              <HelpTip text="Root topic namespace for live zone states, commands, and LWT availability (default: 'sprinklrs')." />
+            </span>
             <input type="text" bind:value={draftMqtt.base_topic} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label class="col-span-2">
-            <span class="text-slate-400">Client ID</span>
+            <span class="text-slate-400">
+              Client ID
+              <HelpTip text="Unique identifier sent to the MQTT broker. If two devices share the same Client ID, the broker disconnects the older one." />
+            </span>
             <input type="text" bind:value={draftMqtt.client_id} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
         </div>
@@ -375,13 +488,15 @@
               checked={draftMqtt.use_tls}
               onchange={(e) => onToggleTls((e.currentTarget as HTMLInputElement).checked)}
             />
-            Use TLS (MQTTS / rustls)
+            <span>Use TLS (MQTTS / rustls)</span>
+            <HelpTip text="Encrypts the MQTT connection with TLS (usually port 8883). Uses system root CAs by default, or provide a custom CA certificate below." />
           </label>
 
           {#if draftMqtt.use_tls}
             <label class="flex items-center gap-2 text-amber-300/90">
               <input type="checkbox" bind:checked={draftMqtt.tls_insecure_skip_verify} />
-              Skip TLS certificate verification (for self-signed LAN brokers)
+              <span>Skip TLS certificate verification</span>
+              <HelpTip text="Allows connecting to a local broker using a self-signed certificate without uploading its CA cert. Recommended only on trusted private LANs." />
             </label>
 
             {#if !draftMqtt.tls_insecure_skip_verify}

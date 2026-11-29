@@ -1,4 +1,5 @@
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Offset, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 use crate::weather::{WeatherDecision, WeatherPolicy};
@@ -210,10 +211,14 @@ impl Default for SensorSettings {
 /// Global controller settings stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
-    /// When true (default), dynamically tracks the host OS timezone (including DST).
+    /// Optional IANA timezone name (e.g. `"Australia/Sydney"`).
+    /// When `None`, tracks the host OS system timezone automatically (DST-aware).
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Legacy flag kept for backwards compatibility; true when `timezone` is `None`.
     #[serde(default = "default_true")]
     pub use_system_timezone: bool,
-    /// Manual UTC offset in minutes used only when `use_system_timezone` is false.
+    /// Fallback manual UTC offset in minutes if `use_system_timezone` is false and `timezone` is `None`.
     pub timezone_offset_mins: i32,
     pub default_quick_run_mins: u16,
     pub weather: WeatherPolicy,
@@ -222,19 +227,44 @@ pub struct SystemSettings {
 }
 
 impl SystemSettings {
-    /// Returns the active UTC offset in minutes, tracking OS local time + DST when automatic.
-    pub fn effective_tz_offset_mins(&self) -> i32 {
+    /// Validates an optional IANA timezone name (`None` = Auto / System).
+    pub fn validate_timezone(tz: Option<&str>) -> Result<Option<String>, String> {
+        let Some(raw) = tz
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        else {
+            return Ok(None);
+        };
+        let parsed: Tz = raw
+            .parse()
+            .map_err(|_| format!("unknown IANA timezone `{raw}`"))?;
+        Ok(Some(parsed.name().to_string()))
+    }
+
+    /// Returns the active UTC offset in minutes at `utc`, respecting IANA DST rules or host OS timezone.
+    pub fn effective_tz_offset_mins_at(&self, utc: DateTime<Utc>) -> i32 {
+        if let Some(name) = self.timezone.as_deref() {
+            if let Ok(tz) = name.parse::<Tz>() {
+                return utc.with_timezone(&tz).offset().fix().local_minus_utc() / 60;
+            }
+        }
         if self.use_system_timezone {
-            Local::now().offset().local_minus_utc() / 60
+            utc.with_timezone(&Local).offset().local_minus_utc() / 60
         } else {
             self.timezone_offset_mins
         }
+    }
+
+    /// Returns the active UTC offset in minutes right now.
+    pub fn effective_tz_offset_mins(&self) -> i32 {
+        self.effective_tz_offset_mins_at(Utc::now())
     }
 }
 
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
+            timezone: None,
             use_system_timezone: true,
             timezone_offset_mins: 0,
             default_quick_run_mins: 10,
@@ -356,4 +386,35 @@ pub struct DayPreview {
     pub weather_decision: WeatherDecision,
     pub scale_pct: u16,
     pub runs: Vec<ScheduledRunPreview>,
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn iana_timezone_handles_dst_and_validation() {
+        assert_eq!(SystemSettings::validate_timezone(None).unwrap(), None);
+        assert_eq!(
+            SystemSettings::validate_timezone(Some("auto")).unwrap(),
+            None
+        );
+        assert_eq!(
+            SystemSettings::validate_timezone(Some("Australia/Sydney")).unwrap(),
+            Some("Australia/Sydney".to_string())
+        );
+        assert!(SystemSettings::validate_timezone(Some("Mars/Olympus")).is_err());
+
+        let settings = SystemSettings {
+            timezone: Some("Australia/Sydney".to_string()),
+            use_system_timezone: false,
+            ..SystemSettings::default()
+        };
+        let summer = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
+        let winter = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
+        assert_eq!(settings.effective_tz_offset_mins_at(summer), 660); // AEDT UTC+11
+        assert_eq!(settings.effective_tz_offset_mins_at(winter), 600); // AEST UTC+10
+    }
 }

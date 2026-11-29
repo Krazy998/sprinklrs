@@ -781,14 +781,9 @@ async fn update_settings(
 
 #[derive(Deserialize)]
 struct WeatherSettingsUpdate {
-    #[serde(default = "default_true")]
-    use_system_timezone: bool,
-    timezone_offset_mins: i32,
+    #[serde(default)]
+    timezone: Option<String>,
     weather: WeatherPolicy,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 async fn update_weather_settings(
@@ -796,6 +791,9 @@ async fn update_weather_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<WeatherSettingsUpdate>,
 ) -> ApiResult<SystemSettings> {
+    let validated_tz = SystemSettings::validate_timezone(req.timezone.as_deref())
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
+
     let updated = {
         let store = state
             .store
@@ -804,8 +802,8 @@ async fn update_weather_settings(
         let mut settings = store
             .load_settings()
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        settings.use_system_timezone = req.use_system_timezone;
-        settings.timezone_offset_mins = req.timezone_offset_mins;
+        settings.use_system_timezone = validated_tz.is_none();
+        settings.timezone = validated_tz;
         settings.weather = req.weather;
         store
             .save_settings(&settings)

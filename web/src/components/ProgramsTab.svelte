@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
   import type { Program, ZoneConfig } from '../lib/types';
+  import HelpTip from './HelpTip.svelte';
 
   interface Props {
     programs: Program[];
@@ -176,7 +177,10 @@
     </label>
 
     <div class="space-y-2 text-xs">
-      <span class="text-slate-400">Cadence</span>
+      <span class="text-slate-400">
+        Cadence
+        <HelpTip text="Controls which days this program runs: specific days of the week, every N days from an anchor date, or odd/even calendar days for local water restrictions." />
+      </span>
       <select
         bind:value={cadenceType}
         class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
@@ -211,7 +215,10 @@
     </div>
 
     <div class="space-y-2 text-xs">
-      <span class="text-slate-400">Start Trigger</span>
+      <span class="text-slate-400">
+        Start Trigger
+        <HelpTip text="Start at a fixed local clock time, or automatically track local sunrise/sunset with a +/- minute offset (e.g. -15 starts 15 minutes before sunrise)." />
+      </span>
       <select
         bind:value={startType}
         class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
@@ -236,7 +243,9 @@
 
     <div class="space-y-2 text-xs">
       <label class="flex items-center gap-2">
-        <input type="checkbox" bind:checked={enableCycleSoak} /> Enable Cycle-and-Soak
+        <input type="checkbox" bind:checked={enableCycleSoak} />
+        <span>Enable Cycle-and-Soak</span>
+        <HelpTip text="Splits long runs into shorter watering cycles separated by soak pauses so slopes and clay soil absorb water without runoff. Other zones in the same group can run while a zone soaks." />
       </label>
       {#if enableCycleSoak}
         <div class="grid grid-cols-2 gap-2">
@@ -251,7 +260,9 @@
         </div>
       {/if}
       <label class="flex items-center gap-2">
-        <input type="checkbox" bind:checked={useWeather} /> Apply Smart Weather ETo Scaling & Skips
+        <input type="checkbox" bind:checked={useWeather} />
+        <span>Apply Smart Weather ETo Scaling & Skips</span>
+        <HelpTip text="Scales this program's zone durations using daily Open-Meteo ETo % and automatically skips runs during pre-rain, freeze, or high-wind conditions. Uncheck for covered greenhouses or fixed drip lines." />
       </label>
     </div>
 
