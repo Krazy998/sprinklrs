@@ -720,8 +720,12 @@ mod tests {
         .unwrap();
 
         let store = Store { conn };
-        store.migrate().expect("migration must succeed on legacy schema");
-        let zones = store.ensure_default_zones(8).expect("seed zones after migration");
+        store
+            .migrate()
+            .expect("migration must succeed on legacy schema");
+        let zones = store
+            .ensure_default_zones(8)
+            .expect("seed zones after migration");
         assert_eq!(zones.len(), 8);
     }
 }
