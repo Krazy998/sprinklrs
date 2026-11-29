@@ -28,7 +28,7 @@ jobs:
             npm install
           fi
           npm run build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-dist
           path: web/dist
@@ -80,7 +80,7 @@ jobs:
           mkdir -p release-artifacts
           cp target/${{ matrix.target }}/release/sprinklrs release-artifacts/sprinklrs-${{ matrix.target }}
           chmod +x release-artifacts/sprinklrs-${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.target }}
           path: release-artifacts/
