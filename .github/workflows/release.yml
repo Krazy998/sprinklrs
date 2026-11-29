@@ -43,14 +43,22 @@ jobs:
       matrix:
         include:
           - target: aarch64-unknown-linux-gnu
-            gcc_pkg: gcc-aarch64-linux-gnu
+            gcc_pkg: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
             linker: aarch64-linux-gnu-gcc
+            cxx: aarch64-linux-gnu-g++
+            ar: aarch64-linux-gnu-ar
             cc_env: CC_aarch64_unknown_linux_gnu
+            cxx_env: CXX_aarch64_unknown_linux_gnu
+            ar_env: AR_aarch64_unknown_linux_gnu
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
           - target: armv7-unknown-linux-gnueabihf
-            gcc_pkg: gcc-arm-linux-gnueabihf
+            gcc_pkg: gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
             linker: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            ar: arm-linux-gnueabihf-ar
             cc_env: CC_armv7_unknown_linux_gnueabihf
+            cxx_env: CXX_armv7_unknown_linux_gnueabihf
+            ar_env: AR_armv7_unknown_linux_gnueabihf
             linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
     steps:
       - uses: actions/checkout@v7
@@ -73,6 +81,8 @@ jobs:
           CARGO_TERM_COLOR: always
         run: |
           export ${{ matrix.cc_env }}=${{ matrix.linker }}
+          export ${{ matrix.cxx_env }}=${{ matrix.cxx }}
+          export ${{ matrix.ar_env }}=${{ matrix.ar }}
           export ${{ matrix.linker_env }}=${{ matrix.linker }}
           cargo build --release --locked --bin sprinklrs --target ${{ matrix.target }}
       - name: Stage binary artifact
