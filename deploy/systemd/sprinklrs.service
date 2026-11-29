@@ -12,19 +12,19 @@ WorkingDirectory=/var/lib/sprinklrs
 StateDirectory=sprinklrs
 StateDirectoryMode=0750
 EnvironmentFile=-/etc/sprinklrs/env
-ExecStart=/usr/local/bin/sprinklrs --data-dir /var/lib/sprinklrs --bind 0.0.0.0:8080
+ExecStart=/opt/sprinklrs/sprinklrs --data-dir /var/lib/sprinklrs
 Restart=on-failure
 RestartSec=3
 WatchdogSec=30
 TimeoutStopSec=10
 KillSignal=SIGTERM
 
-# Hardening
+# Security Hardening (non-root least-privilege)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/sprinklrs /usr/local/bin
+ReadWritePaths=/var/lib/sprinklrs /opt/sprinklrs
 DevicePolicy=closed
 DeviceAllow=/dev/gpiomem rw
 DeviceAllow=/dev/gpiochip0 rw

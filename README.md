@@ -26,6 +26,15 @@ sprinklrs/
 └── docs/           # Architecture, hardware safety, Home Assistant MQTT, release signing
 ```
 
+## Raspberry Pi 4 One-Line Install
+
+See the full **[Raspberry Pi Installation Guide](docs/INSTALL.md)** (includes private-repo PAT instructions, OpenSprinkler conflict guard, and non-root hardening details):
+
+```bash
+# Once public (for private repo with PAT, see docs/INSTALL.md):
+curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/deploy/install.sh | sudo bash
+```
+
 ## Quick Start (Local Dry-Run)
 
 ```bash
@@ -43,6 +52,7 @@ cargo run --bin sprinklrs -- --dry-run --bind 127.0.0.1:8080
 
 ## Documentation
 
+- [Raspberry Pi 4 Installation Guide](docs/INSTALL.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Hardware & Fail-Safe Design](docs/HARDWARE.md)
 - [Home Assistant MQTT Auto-Discovery](docs/HOME_ASSISTANT.md)
