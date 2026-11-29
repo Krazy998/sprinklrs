@@ -133,6 +133,9 @@ export interface MqttSettings {
   port: number;
   username: string | null;
   password: string | null;
+  use_tls: boolean;
+  tls_ca_pem: string | null;
+  tls_insecure_skip_verify: boolean;
   discovery_prefix: string;
   base_topic: string;
   client_id: string;
@@ -181,12 +184,77 @@ export interface AnalyticsSummary {
   }[];
 }
 
-export interface ApiTokenRecord {
-  id: number;
+export interface ShiftRegisterPinInfo {
+  signal: string;
+  bcm_gpio: number;
+  physical_pin: number | null;
+  active_low: boolean;
+  state: string;
+  notes: string;
+}
+
+export interface BoardBitInfo {
+  bit: number;
+  zone_id: number;
+  zone_name: string;
+  active: boolean;
+}
+
+export interface ShiftRegisterBoardInfo {
+  board_index: number;
+  binary: string;
+  hex: string;
+  bits: BoardBitInfo[];
+}
+
+export interface SensorPinInfo {
   name: string;
-  prefix: string;
-  created_at: string;
-  last_used_at: string | null;
+  enabled: boolean;
+  bcm_gpio: number;
+  config: string;
+  live_value: string;
+}
+
+export interface GpioDiagnostics {
+  driver_mode: string;
+  num_boards: number;
+  total_zones: number;
+  solenoid_stagger_ms: number;
+  active_zones: number[];
+  shift_register_pins: ShiftRegisterPinInfo[];
+  boards: ShiftRegisterBoardInfo[];
+  sensors: SensorPinInfo[];
+}
+
+export interface DateTimeInfo {
+  utc_iso: string;
+  local_formatted: string;
+  timezone_offset_mins: number;
+  timezone_label: string;
+  process_uptime_secs: number;
+  host_uptime_secs: number | null;
+}
+
+export interface SystemInfoResponse {
+  version: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  distro: string | null;
+  device_model: string | null;
+  cpu_temp_c: number | null;
+  load_avg: [number, number, number] | null;
+  memory_total_mb: number | null;
+  memory_used_mb: number | null;
+  process_rss_mb: number | null;
+  db_path: string;
+  db_size_kb: number | null;
+  mqtt_enabled: boolean;
+  mqtt_connected: boolean;
+  mqtt_last_error: string | null;
+  weather_last_fetched: string | null;
+  datetime: DateTimeInfo;
+  gpio: GpioDiagnostics;
 }
 
 export interface UpdaterStatus {

@@ -5,7 +5,7 @@ use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::extract::{FromRequestParts, OptionalFromRequestParts};
-use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::header::COOKIE;
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use crate::state::AppState;
 
 pub const SESSION_COOKIE_NAME: &str = "sprinklrs_session";
 
-/// Authenticated principal extracted from either a session cookie or Bearer API token.
+/// Authenticated administrator extracted from the HttpOnly session cookie.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub principal: String,
@@ -66,25 +66,6 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        // 1. Check `Authorization: Bearer <token>`
-        if let Some(auth_hdr) = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(raw) = auth_hdr.strip_prefix("Bearer ").map(str::trim) {
-                let hashed = hash_token(raw);
-                if let Ok(store) = state.store.lock() {
-                    if let Ok(Some(name)) = store.validate_api_token(&hashed) {
-                        return Ok(AuthUser {
-                            principal: format!("token:{name}"),
-                        });
-                    }
-                }
-            }
-        }
-
-        // 2. Check session cookie
         if let Some(raw_cookie) = extract_session_cookie(parts) {
             let hashed = hash_token(&raw_cookie);
             if let Ok(store) = state.store.lock() {

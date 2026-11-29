@@ -3,6 +3,7 @@ mod assets;
 mod auth;
 mod mqtt;
 mod state;
+mod system;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,7 +17,7 @@ use clap::Parser;
 use sprinklrs_core::scheduler::{IrrigationEngine, SensorInputs};
 use sprinklrs_core::storage::Store;
 use sprinklrs_core::weather::{fetch_open_meteo, WeatherDecision};
-use sprinklrs_hardware::sensors::build_sensor_driver;
+use sprinklrs_hardware::sensors::{build_sensor_driver, SensorReadings};
 use sprinklrs_hardware::simulator::DryRunDriver;
 use sprinklrs_hardware::{HardwareConfig, ValveDriver};
 use sprinklrs_updater::UpdateState;
@@ -126,6 +127,9 @@ async fn run_engine_loop(state: Arc<AppState>) {
             .lock()
             .map(|mut s| s.poll(now_mono))
             .unwrap_or_default();
+        if let Ok(mut last) = state.last_sensor_readings.lock() {
+            *last = sensor_readings;
+        }
         let weather_decision = state
             .weather_cache
             .read()
@@ -235,17 +239,20 @@ async fn main() -> anyhow::Result<()> {
     let settings = store.load_settings()?;
     let cached_weather = store.load_weather_cache()?;
 
-    let driver = build_driver(cli.dry_run, hw_config)?;
+    let driver = build_driver(cli.dry_run, hw_config.clone())?;
     let sensors = build_sensor_driver(cli.dry_run, &settings.sensors);
     let engine = IrrigationEngine::new(zones, programs, settings);
     let (ws_tx, _) = broadcast::channel(64);
 
     let state = Arc::new(AppState {
+        started_at: Instant::now(),
         dry_run: cli.dry_run,
         data_dir: cli.data_dir.clone(),
+        hw_config,
         github_token: cli.github_token.clone(),
         driver: Mutex::new(driver),
         sensors: Mutex::new(sensors),
+        last_sensor_readings: Mutex::new(SensorReadings::default()),
         engine: Mutex::new(engine),
         store: Mutex::new(store),
         weather_cache: RwLock::new(cached_weather),
@@ -254,6 +261,7 @@ async fn main() -> anyhow::Result<()> {
         staged_update: RwLock::new(None),
         ws_tx,
         mqtt_connected: AtomicBool::new(false),
+        mqtt_last_error: RwLock::new(None),
     });
 
     info!(
