@@ -1,6 +1,12 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
-  import type { MqttSettings, SystemInfoResponse, SystemSettings, ZoneConfig } from '../lib/types';
+  import type {
+    MqttSettings,
+    SystemInfoResponse,
+    SystemSettings,
+    WeatherPolicy,
+    ZoneConfig,
+  } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
@@ -62,11 +68,54 @@
     label: formatTzOption(tz),
   }));
 
-  let draftZones = $derived<ZoneConfig[]>(structuredClone($state.snapshot(zones)));
-  let draftBoards = $derived<number>(settings.num_boards || 1);
-  let draftWeather = $derived(structuredClone($state.snapshot(settings.weather)));
-  let draftTimezone = $derived<string>(settings.timezone ?? '');
-  let draftMqtt = $derived<MqttSettings>(structuredClone($state.snapshot(settings.mqtt)));
+  let draftZones = $state<ZoneConfig[]>([]);
+  let draftBoards = $state<number>(1);
+  let draftWeather = $state<WeatherPolicy>({
+    enabled: true,
+    latitude: 0,
+    longitude: 0,
+    baseline_eto_mm: 4.5,
+    pre_rain_skip_mm: 5.0,
+    freeze_guard_c: 2.0,
+    wind_guard_kph: 30.0,
+    heatwave_temp_c: 35.0,
+    heatwave_boost_pct: 20,
+    min_scale_pct: 0,
+    max_scale_pct: 150,
+  });
+  let draftTimezone = $state<string>('');
+  let draftMqtt = $state<MqttSettings>({
+    enabled: false,
+    host: '127.0.0.1',
+    port: 1883,
+    username: null,
+    password: null,
+    use_tls: false,
+    tls_ca_pem: null,
+    tls_insecure_skip_verify: false,
+    discovery_prefix: 'homeassistant',
+    base_topic: 'sprinklrs',
+    client_id: 'sprinklrs-pi',
+  });
+
+  $effect(() => {
+    draftZones = structuredClone($state.snapshot(zones));
+  });
+
+  $effect(() => {
+    draftBoards = settings.num_boards || 1;
+    draftWeather = structuredClone($state.snapshot(settings.weather));
+    draftTimezone = settings.timezone ?? '';
+    draftMqtt = structuredClone($state.snapshot(settings.mqtt));
+  });
+
+  async function onUploadCaCert(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    draftMqtt.tls_ca_pem = await file.text();
+    input.value = '';
+  }
 
   let showMqttPassword = $state(false);
   let zonesNotice = $state<string | null>(null);
@@ -535,18 +584,35 @@
             </label>
 
             {#if !draftMqtt.tls_insecure_skip_verify}
-              <label class="block">
-                <span class="text-slate-400">Custom CA Certificate PEM (optional — leave blank for system root CAs)</span>
+              <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-slate-400">Custom CA Certificate PEM (optional — leave blank for system root CAs)</span>
+                  <div class="flex items-center gap-2">
+                    <label class="cursor-pointer rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-slate-700">
+                      Load .crt / .pem
+                      <input type="file" accept=".pem,.crt,.cer,text/plain" onchange={onUploadCaCert} class="hidden" />
+                    </label>
+                    {#if draftMqtt.tls_ca_pem}
+                      <button
+                        type="button"
+                        onclick={() => (draftMqtt.tls_ca_pem = null)}
+                        class="text-[11px] text-rose-400 hover:underline"
+                      >
+                        Clear
+                      </button>
+                    {/if}
+                  </div>
+                </div>
                 <textarea
-                  rows={3}
+                  rows={4}
                   value={draftMqtt.tls_ca_pem ?? ''}
                   oninput={(e) => {
                     draftMqtt.tls_ca_pem = (e.currentTarget as HTMLTextAreaElement).value;
                   }}
                   placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
-                  class="mt-1 w-full rounded border border-slate-700 bg-slate-900 p-2 font-mono text-[11px]"
+                  class="w-full rounded border border-slate-700 bg-slate-900 p-2 font-mono text-[11px]"
                 ></textarea>
-              </label>
+              </div>
             {/if}
           {/if}
         </div>
