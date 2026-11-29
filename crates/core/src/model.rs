@@ -133,6 +133,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_num_boards() -> usize {
+    1
+}
+
 /// MQTT / Home Assistant Auto-Discovery configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MqttSettings {
@@ -211,6 +215,9 @@ impl Default for SensorSettings {
 /// Global controller settings stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
+    /// Number of chained 8-station 74HC595 OSPi boards (1 = 8 stations .. 9 = 72 stations).
+    #[serde(default = "default_num_boards")]
+    pub num_boards: usize,
     /// Optional IANA timezone name (e.g. `"Australia/Sydney"`).
     /// When `None`, tracks the host OS system timezone automatically (DST-aware).
     #[serde(default)]
@@ -264,6 +271,7 @@ impl SystemSettings {
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
+            num_boards: 1,
             timezone: None,
             use_system_timezone: true,
             timezone_offset_mins: 0,

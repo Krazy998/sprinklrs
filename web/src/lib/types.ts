@@ -158,6 +158,7 @@ export interface SensorSettings {
 }
 
 export interface SystemSettings {
+  num_boards: number;
   timezone: string | null;
   use_system_timezone: boolean;
   timezone_offset_mins: number;

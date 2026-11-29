@@ -18,7 +18,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub dry_run: bool,
     pub data_dir: PathBuf,
-    pub hw_config: HardwareConfig,
+    pub hw_config: Mutex<HardwareConfig>,
     pub github_token: Option<String>,
     pub driver: Mutex<Box<dyn ValveDriver>>,
     pub sensors: Mutex<Box<dyn SensorDriver>>,
@@ -40,6 +40,10 @@ impl AppState {
             github_token: self.github_token.clone(),
             ..UpdaterConfig::default()
         }
+    }
+
+    pub fn total_zones(&self) -> usize {
+        self.hw_config.lock().map(|c| c.total_zones()).unwrap_or(8)
     }
 
     pub fn current_snapshot(&self) -> ControllerSnapshot {

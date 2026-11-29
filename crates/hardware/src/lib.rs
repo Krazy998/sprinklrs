@@ -67,6 +67,9 @@ pub trait ValveDriver: Send {
     /// Total number of addressable zones across the main board and chained expansion boards.
     fn total_zones(&self) -> usize;
 
+    /// Dynamically resizes the chained 8-station 74HC595 board count (1..=9) without restarting.
+    fn resize_boards(&mut self, num_boards: usize) -> Result<(), HardwareError>;
+
     /// Applies the desired set of active zones, staggering rising edges (OFF -> ON)
     /// to prevent simultaneous solenoid inrush spikes.
     fn apply_zones(&mut self, active: &[ZoneId]) -> Result<(), HardwareError>;

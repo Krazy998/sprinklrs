@@ -127,6 +127,21 @@ mod linux_impl {
             self.shadow_state.len()
         }
 
+        fn resize_boards(&mut self, num_boards: usize) -> Result<(), HardwareError> {
+            let clamped = num_boards.clamp(1, 9);
+            let new_total = clamped * 8;
+            self.config.num_boards = clamped;
+            self.shadow_state.resize(new_total, false);
+            let state_copy = self.shadow_state.clone();
+            self.shift_out(&state_copy);
+            info!(
+                boards = clamped,
+                zones = new_total,
+                "resized OSPi 74HC595 shift-register chain"
+            );
+            Ok(())
+        }
+
         fn apply_zones(&mut self, active: &[ZoneId]) -> Result<(), HardwareError> {
             let total = self.total_zones();
             let mut target = vec![false; total];

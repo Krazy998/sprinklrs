@@ -231,11 +231,16 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
         .lock()
         .map(|d| d.active_zones())
         .unwrap_or_default();
+    let hw = state
+        .hw_config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
     let zones = state
         .store
         .lock()
         .ok()
-        .and_then(|s| s.list_zones().ok())
+        .and_then(|s| s.list_zones_up_to(hw.total_zones()).ok())
         .unwrap_or_default();
     let sensor_readings = state
         .last_sensor_readings
@@ -248,7 +253,6 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
     let db_path = state.data_dir.join("sprinklrs.db");
     let db_size_kb = fs::metadata(&db_path).ok().map(|m| m.len() / 1024);
 
-    let hw = &state.hw_config;
     let mut boards = Vec::with_capacity(hw.num_boards);
     for b in 0..hw.num_boards {
         let mut byte_val: u8 = 0;

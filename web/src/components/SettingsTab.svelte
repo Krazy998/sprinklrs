@@ -63,6 +63,7 @@
   }));
 
   let draftZones = $derived<ZoneConfig[]>(structuredClone($state.snapshot(zones)));
+  let draftBoards = $derived<number>(settings.num_boards || 1);
   let draftWeather = $derived(structuredClone($state.snapshot(settings.weather)));
   let draftTimezone = $derived<string>(settings.timezone ?? '');
   let draftMqtt = $derived<MqttSettings>(structuredClone($state.snapshot(settings.mqtt)));
@@ -72,6 +73,21 @@
   let weatherNotice = $state<string | null>(null);
   let mqttNotice = $state<string | null>(null);
   let errorNotice = $state<string | null>(null);
+
+  async function saveBoards(numBoards: number) {
+    errorNotice = null;
+    zonesNotice = null;
+    try {
+      await apiFetch('/api/settings/boards', {
+        method: 'PUT',
+        body: JSON.stringify({ num_boards: numBoards }),
+      });
+      zonesNotice = `Updated hardware to ${numBoards} board${numBoards > 1 ? 's' : ''} (${numBoards * 8} stations)`;
+      onRefresh();
+    } catch (e) {
+      errorNotice = e instanceof Error ? e.message : 'Failed to update station boards';
+    }
+  }
 
   async function saveAllZones() {
     errorNotice = null;
@@ -146,18 +162,37 @@
 
   <!-- Zones Table (Single Save All Button) -->
   <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-base font-semibold">Zones & Hard Safety Fuses</h2>
         <p class="text-xs text-slate-400">
           Edit multiple zones below and save all changes at once. Hover any <span class="font-semibold text-slate-300">?</span> for details.
         </p>
       </div>
-      {#if zonesNotice}
-        <span class="rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300">
-          {zonesNotice}
-        </span>
-      {/if}
+      <div class="flex flex-wrap items-center gap-3">
+        {#if zonesNotice}
+          <span class="rounded-md bg-emerald-500/15 px-2.5 py-1 text-xs text-emerald-300">
+            {zonesNotice}
+          </span>
+        {/if}
+        <label class="flex items-center gap-2 text-xs">
+          <span class="text-slate-400">
+            OSPi Expansion Boards
+            <HelpTip text="Each 74HC595 shift-register board adds 8 irrigation stations (Main OSPi = 1 board / 8 stations; add 1 board per 8-zone expansion or 2 per 16-zone expansion, up to 72 stations). Applies immediately without restarting; reducing boards hides higher zones while keeping their saved names." />
+          </span>
+          <select
+            value={draftBoards}
+            onchange={(e) => saveBoards(Number((e.currentTarget as HTMLSelectElement).value))}
+            class="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-100"
+          >
+            {#each [1, 2, 3, 4, 5, 6, 7, 8, 9] as b}
+              <option value={b}>
+                {b} {b === 1 ? 'Board' : 'Boards'} ({b * 8} stations)
+              </option>
+            {/each}
+          </select>
+        </label>
+      </div>
     </div>
 
     <div class="overflow-x-auto">

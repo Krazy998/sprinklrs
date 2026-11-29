@@ -79,6 +79,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/weather/refresh", post(refresh_weather))
         .route("/api/analytics", get(get_analytics))
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/settings/boards", put(update_boards_settings))
         .route("/api/settings/weather", put(update_weather_settings))
         .route("/api/settings/mqtt", put(update_mqtt_settings))
         // System diagnostics & GPIO inspector
@@ -349,11 +350,12 @@ async fn list_zones(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Vec<ZoneConfig>> {
+    let total = state.total_zones();
     let zones = state
         .store
         .lock()
         .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
-        .list_zones()
+        .list_zones_up_to(total)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(zones))
 }
@@ -368,6 +370,7 @@ async fn update_zones_bulk(
             z.max_runtime_secs = 60;
         }
     }
+    let total = state.total_zones();
     let zones = {
         let store = state
             .store
@@ -377,7 +380,7 @@ async fn update_zones_bulk(
             .upsert_zones_bulk(&incoming)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         store
-            .list_zones()
+            .list_zones_up_to(total)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     if let Ok(mut eng) = state.engine.lock() {
@@ -397,6 +400,7 @@ async fn update_zone(
     if zone.max_runtime_secs == 0 {
         zone.max_runtime_secs = 60;
     }
+    let total = state.total_zones();
     let zones = {
         let store = state
             .store
@@ -406,7 +410,7 @@ async fn update_zone(
             .upsert_zone(&zone)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         store
-            .list_zones()
+            .list_zones_up_to(total)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     };
     if let Ok(mut eng) = state.engine.lock() {
@@ -661,13 +665,14 @@ async fn schedule_preview(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Vec<DayPreview>> {
+    let total = state.total_zones();
     let (zones, programs, settings) = {
         let store = state
             .store
             .lock()
             .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
         let zones = store
-            .list_zones()
+            .list_zones_up_to(total)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let programs = store
             .list_programs()
@@ -777,6 +782,84 @@ async fn update_settings(
     }
     state.broadcast_snapshot();
     Ok(Json(settings))
+}
+
+#[derive(Deserialize)]
+struct BoardsUpdateReq {
+    num_boards: usize,
+}
+
+#[derive(Serialize)]
+struct BoardsUpdateResp {
+    num_boards: usize,
+    total_zones: usize,
+    zones: Vec<ZoneConfig>,
+}
+
+async fn update_boards_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BoardsUpdateReq>,
+) -> ApiResult<BoardsUpdateResp> {
+    let num_boards = req.num_boards.clamp(1, 9);
+    let total_zones = num_boards * 8;
+
+    // Stop any active or queued zones beyond the new station count
+    let stopped_logs = {
+        let mut logs = Vec::new();
+        if let Ok(mut eng) = state.engine.lock() {
+            let old_total = state.total_zones();
+            for zid in (total_zones + 1)..=old_total {
+                logs.extend(eng.stop_zone(ZoneId(zid as u16), Utc::now()));
+            }
+        }
+        logs
+    };
+
+    // Resize physical / dry-run shift-register driver live
+    state
+        .driver
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "driver lock"))?
+        .resize_boards(num_boards)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Ok(mut hw) = state.hw_config.lock() {
+        hw.num_boards = num_boards;
+    }
+
+    let (settings, zones) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        for l in &stopped_logs {
+            let _ = store.insert_run_log(l);
+        }
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.num_boards = num_boards;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let zones = store
+            .ensure_default_zones(total_zones)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (settings, zones)
+    };
+
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(settings);
+        eng.set_zones(zones.clone());
+    }
+    state.broadcast_snapshot();
+
+    Ok(Json(BoardsUpdateResp {
+        num_boards,
+        total_zones,
+        zones,
+    }))
 }
 
 #[derive(Deserialize)]
