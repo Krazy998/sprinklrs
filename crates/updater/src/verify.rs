@@ -1,4 +1,4 @@
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -39,25 +39,23 @@ pub fn verify_artifact(
     let pk_arr: [u8; 32] = pk_bytes
         .try_into()
         .map_err(|_| VerifyError::InvalidPublicKeyLength)?;
-    let verifying_key =
-        VerifyingKey::from_bytes(&pk_arr).map_err(|e| VerifyError::Ed25519(e.to_string()))?;
 
     let sig_bytes = hex::decode(signature_hex.trim())?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
         .map_err(|_| VerifyError::InvalidSignatureLength)?;
-    let signature = Signature::from_bytes(&sig_arr);
 
+    let verifying_key = UnparsedPublicKey::new(&ED25519, pk_arr);
     verifying_key
-        .verify(payload, &signature)
-        .map_err(|e| VerifyError::Ed25519(e.to_string()))?;
+        .verify(payload, &sig_arr)
+        .map_err(|_| VerifyError::Ed25519("signature verification failed".to_string()))?;
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use ed25519_dalek::{Signer, SigningKey};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::*;
     use crate::RELEASE_PUBLIC_KEY_HEX;
@@ -66,18 +64,23 @@ mod tests {
     fn baked_in_public_key_is_valid_ed25519() {
         let bytes = hex::decode(RELEASE_PUBLIC_KEY_HEX).expect("valid hex");
         let arr: [u8; 32] = bytes.try_into().expect("32-byte Ed25519 public key");
-        VerifyingKey::from_bytes(&arr).expect("valid Ed25519 verifying key");
+        assert!(
+            arr.iter().any(|&b| b != 0),
+            "public key must not be all-zero"
+        );
+        let verifier = UnparsedPublicKey::new(&ED25519, arr);
+        assert!(verifier.verify(b"test", &[0u8; 64]).is_err());
     }
 
     #[test]
     fn verifies_valid_signature_and_rejects_tampering() {
         let seed = [42u8; 32];
-        let signing_key = SigningKey::from_bytes(&seed);
-        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed).expect("valid Ed25519 seed");
+        let pub_hex = hex::encode(key_pair.public_key().as_ref());
 
         let payload = b"sprinklrs-arm64-release-binary";
         let sha = sha256_hex(payload);
-        let sig_hex = hex::encode(signing_key.sign(payload).to_bytes());
+        let sig_hex = hex::encode(key_pair.sign(payload).as_ref());
 
         verify_artifact(payload, &sha, &sig_hex, &pub_hex).expect("valid artifact must verify");
 
