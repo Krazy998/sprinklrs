@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
   import type { SystemInfoResponse, UpdaterStatus } from '../lib/types';
+  import HelpTip from './HelpTip.svelte';
 
   interface Props {
     systemInfo: SystemInfoResponse | null;
@@ -138,6 +139,7 @@
             Mode: <span class="font-semibold text-slate-200">{systemInfo.gpio.driver_mode}</span> ·
             {systemInfo.gpio.num_boards} board(s) ({systemInfo.gpio.total_zones} zones) ·
             Solenoid rising-edge stagger: {systemInfo.gpio.solenoid_stagger_ms}ms
+            <HelpTip text="Spaces consecutive solenoid turn-on transitions by this delay so 24VAC inrush spikes never brown out the Raspberry Pi or power supply. Turning valves OFF always happens immediately." />
           </p>
         </div>
       </div>

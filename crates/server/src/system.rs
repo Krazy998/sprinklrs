@@ -203,10 +203,13 @@ fn read_system_timezone_name() -> Option<String> {
     None
 }
 
-fn format_tz_label(offset_mins: i32, use_system: bool) -> String {
+fn format_tz_label(offset_mins: i32, configured_tz: Option<&str>, use_system: bool) -> String {
     let sign = if offset_mins >= 0 { '+' } else { '-' };
     let abs = offset_mins.abs();
     let utc = format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60);
+    if let Some(iana) = configured_tz {
+        return format!("{iana} ({utc})");
+    }
     if use_system {
         if let Some(iana) = read_system_timezone_name() {
             return format!("{iana} ({utc} · System Auto)");
@@ -407,7 +410,11 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
             utc_iso: now_utc.to_rfc3339(),
             local_formatted: local_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
             timezone_offset_mins: tz_offset,
-            timezone_label: format_tz_label(tz_offset, settings.use_system_timezone),
+            timezone_label: format_tz_label(
+                tz_offset,
+                settings.timezone.as_deref(),
+                settings.use_system_timezone,
+            ),
             process_uptime_secs: state.started_at.elapsed().as_secs(),
             host_uptime_secs: read_host_uptime(),
         },
