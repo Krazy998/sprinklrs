@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-hardware"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rppal",
  "sprinklrs-core",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-updater"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
