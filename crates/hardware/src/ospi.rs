@@ -1,3 +1,25 @@
+/// Maximum chained 8-station 74HC595 boards supported by OSPi (9 boards = 72 stations).
+/// We always flush all `MAX_BOARDS * 8` bits (zero-padded beyond `num_boards`), matching
+/// OpenSprinkler's `apply_all_station_bits`, so physically attached expansion boards never
+/// receive shifted-out stale bits.
+pub const MAX_BOARDS: usize = 9;
+pub const MAX_CHAIN_BITS: usize = MAX_BOARDS * 8;
+
+/// Builds the exact MSB-first serial bitstream sent to the 74HC595 chain:
+/// - Furthest board (`MAX_BOARDS - 1`) bit 7 first, down to board 0 bit 0 (Zone 1) last.
+/// - Any board slot beyond `active_bits.len()` is padded with `false`.
+pub fn build_shift_frame(active_bits: &[bool]) -> [bool; MAX_CHAIN_BITS] {
+    let mut padded = [false; MAX_CHAIN_BITS];
+    let copy_len = active_bits.len().min(MAX_CHAIN_BITS);
+    padded[..copy_len].copy_from_slice(&active_bits[..copy_len]);
+
+    let mut serial = [false; MAX_CHAIN_BITS];
+    for (out_idx, &bit) in padded.iter().rev().enumerate() {
+        serial[out_idx] = bit;
+    }
+    serial
+}
+
 /// Computes the exact sequence of intermediate station bitmasks needed to transition
 /// from `current` to `target` with rising-edge solenoid stagger:
 ///
@@ -35,18 +57,39 @@ pub fn compute_staggered_steps(current: &[bool], target: &[bool]) -> Vec<Vec<boo
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use rppal::gpio::{Gpio, OutputPin};
     use sprinklrs_core::model::ZoneId;
     use tracing::{error, info, warn};
 
-    use super::compute_staggered_steps;
+    use super::{build_shift_frame, compute_staggered_steps};
     use crate::{HardwareConfig, HardwareError, ValveDriver};
+
+    /// Microsecond setup/hold delay between GPIO edge transitions.
+    ///
+    /// Direct `/dev/gpiomem` writes on a 1.5 GHz Raspberry Pi 4 toggle pins at ~30 MHz (~25 ns),
+    /// which violates setup/hold timing through OSPi's 3.3V→5V shift-register input network and
+    /// expansion ribbon cables. A 15 µs delay (~22 kHz clock) matches OpenSprinkler's `lgpio`
+    /// timing and shifts all 72 bits in ~3.3 ms with clean, glitch-free edges.
+    const SHIFT_EDGE_DELAY_US: u64 = 15;
+    const LATCH_EDGE_DELAY_US: u64 = 20;
+
+    #[inline]
+    fn delay_us(us: u64) {
+        let start = Instant::now();
+        let dur = Duration::from_micros(us);
+        while start.elapsed() < dur {
+            std::hint::spin_loop();
+        }
+    }
 
     /// OSPi 74HC595 shift-register hardware driver.
     ///
     /// Safety guarantees:
-    /// - Initializes `OE` HIGH (outputs disabled) before shifting out all zeros.
+    /// - Initializes `OE` HIGH (outputs disabled) and `LATCH` HIGH before shifting out 72 zeros.
+    /// - Enforces 15 µs DATA setup & CLOCK pulse timing to prevent bit bleed on Pi 4 MMIO GPIO.
+    /// - Always flushes all 72 bits (`MAX_BOARDS = 9`) so attached expansion boards stay deterministic.
     /// - Staggers rising-edge valve activations to prevent 24VAC transformer brownout.
     /// - Implements `Drop` to pull `OE` HIGH and clear all shift registers on exit or unwind.
     pub struct OspiDriver {
@@ -62,7 +105,8 @@ mod linux_impl {
         pub fn new(config: HardwareConfig) -> Result<Self, HardwareError> {
             let gpio = Gpio::new().map_err(|e| HardwareError::Gpio(e.to_string()))?;
 
-            // Drive OE HIGH first so outputs remain disabled during boot/init.
+            // Drive OE HIGH first so outputs remain disabled during boot/init,
+            // and LATCH HIGH to match OpenSprinkler's idle latch polarity.
             let pin_oe = gpio
                 .get(config.pin_oe)
                 .map_err(|e| HardwareError::Gpio(e.to_string()))?
@@ -70,7 +114,7 @@ mod linux_impl {
             let pin_latch = gpio
                 .get(config.pin_latch)
                 .map_err(|e| HardwareError::Gpio(e.to_string()))?
-                .into_output_low();
+                .into_output_high();
             let pin_data = gpio
                 .get(config.pin_data)
                 .map_err(|e| HardwareError::Gpio(e.to_string()))?
@@ -90,35 +134,48 @@ mod linux_impl {
                 shadow_state: vec![false; total],
             };
 
-            // Shift out all zeros while OE is HIGH, then enable outputs (OE LOW).
+            // Shift out all 72 zeros while OE is HIGH, then enable outputs (OE LOW).
+            delay_us(50);
             driver.shift_out(&vec![false; total]);
             driver.pin_oe.set_low();
 
             info!(
                 boards = driver.config.num_boards,
                 zones = total,
+                edge_delay_us = SHIFT_EDGE_DELAY_US,
                 "OSPi 74HC595 driver initialized with all outputs zeroed"
             );
             Ok(driver)
         }
 
         fn shift_out(&mut self, bits: &[bool]) {
-            self.pin_clock.set_low();
-            self.pin_latch.set_low();
+            let serial_bits = build_shift_frame(bits);
 
-            // Shift MSB-first across chained boards so station 1 lands at Q0 of board 0.
-            for &bit in bits.iter().rev() {
+            self.pin_latch.set_low();
+            delay_us(LATCH_EDGE_DELAY_US);
+
+            for bit in serial_bits {
                 self.pin_clock.set_low();
+                delay_us(SHIFT_EDGE_DELAY_US);
+
                 if bit {
                     self.pin_data.set_high();
                 } else {
                     self.pin_data.set_low();
                 }
+                delay_us(SHIFT_EDGE_DELAY_US);
+
                 self.pin_clock.set_high();
+                delay_us(SHIFT_EDGE_DELAY_US);
             }
 
+            self.pin_clock.set_low();
+            self.pin_data.set_low();
+            delay_us(LATCH_EDGE_DELAY_US);
+
+            // Rising edge latches shifted bits to Q0..Q7; leave LATCH resting HIGH (OpenSprinkler parity).
             self.pin_latch.set_high();
-            self.pin_latch.set_low();
+            delay_us(LATCH_EDGE_DELAY_US);
         }
     }
 
@@ -165,6 +222,13 @@ mod linux_impl {
             Ok(())
         }
 
+        fn refresh(&mut self) -> Result<(), HardwareError> {
+            let state_copy = self.shadow_state.clone();
+            self.shift_out(&state_copy);
+            self.pin_oe.set_low();
+            Ok(())
+        }
+
         fn emergency_all_off(&mut self) -> Result<(), HardwareError> {
             warn!("OSPi emergency_all_off triggered: pulling OE=HIGH and zeroing shift registers");
             self.pin_oe.set_high();
@@ -198,6 +262,24 @@ pub use linux_impl::OspiDriver;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_shift_frame_places_zone_1_last_and_pads_72_bits() {
+        // Zone 1 = index 0, Zone 7 = index 6
+        let mut bits = vec![false; 8];
+        bits[0] = true; // Zone 1
+        bits[6] = true; // Zone 7
+
+        let serial = build_shift_frame(&bits);
+        assert_eq!(serial.len(), 72);
+        // Zone 1 must be shifted LAST (serial[71]) so it lands on Q0 of board 0
+        assert!(serial[71]);
+        // Zone 7 must be shifted at index 71 - 6 = 65 so it lands on Q6 of board 0
+        assert!(serial[65]);
+        // All other 70 bits (including boards 1..8) must be false
+        let on_count = serial.iter().filter(|&&b| b).count();
+        assert_eq!(on_count, 2);
+    }
 
     #[test]
     fn staggers_rising_edges_but_drops_falling_edges_immediately() {
