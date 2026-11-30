@@ -487,7 +487,8 @@
         </thead>
         <tbody class="divide-y divide-slate-800/70">
           {#each draftZones as z (z.id)}
-            <tr>
+            {@const isAux = z.role !== 'standard'}
+            <tr class={isAux ? 'bg-indigo-950/15' : ''}>
               <td class="py-2 pr-2 font-mono text-slate-300">Z{z.id}</td>
               <td class="py-2 pr-2">
                 <input
@@ -507,26 +508,39 @@
                 </select>
               </td>
               <td class="py-2 pr-2">
-                <select
-                  bind:value={z.category}
-                  class="rounded border border-slate-700 bg-slate-950 px-2 py-1"
-                >
-                  <option value="lawn">🌿 Lawn</option>
-                  <option value="drip">💧 Drip</option>
-                  <option value="garden">🌺 Garden</option>
-                  <option value="veggies">🥕 Veggies</option>
-                  <option value="trees">🌳 Trees</option>
-                  <option value="other">🚿 Other</option>
-                </select>
+                {#if isAux}
+                  <span
+                    class="inline-block rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-300"
+                    title="Auxiliary output — opens automatically whenever a standard zone runs and is not shown as an irrigation zone"
+                  >
+                    Auto · {z.role === 'master_valve' ? 'Master' : 'Pump'}
+                  </span>
+                {:else}
+                  <select
+                    bind:value={z.category}
+                    class="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  >
+                    <option value="lawn">🌿 Lawn</option>
+                    <option value="drip">💧 Drip</option>
+                    <option value="garden">🌺 Garden</option>
+                    <option value="veggies">🥕 Veggies</option>
+                    <option value="trees">🌳 Trees</option>
+                    <option value="other">🚿 Other</option>
+                  </select>
+                {/if}
               </td>
               <td class="py-2 pr-2">
-                <input
-                  type="number"
-                  min={0}
-                  max={15}
-                  bind:value={z.group_id}
-                  class="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1"
-                />
+                {#if isAux}
+                  <span class="text-slate-600" title="Concurrency groups only apply to standard irrigation zones">—</span>
+                {:else}
+                  <input
+                    type="number"
+                    min={0}
+                    max={15}
+                    bind:value={z.group_id}
+                    class="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  />
+                {/if}
               </td>
               <td class="py-2 pr-2">
                 <input
@@ -538,48 +552,64 @@
                 />
               </td>
               <td class="py-2 pr-2">
-                <input
-                  type="number"
-                  min={0}
-                  max={200}
-                  step="0.5"
-                  placeholder="Off"
-                  value={z.expected_flow_lpm ?? ''}
-                  oninput={(e) => {
-                    const raw = (e.currentTarget as HTMLInputElement).value.trim();
-                    const parsed = Number(raw);
-                    z.expected_flow_lpm = raw === '' || !Number.isFinite(parsed) || parsed <= 0 ? null : parsed;
-                  }}
-                  aria-label="Expected flow L/min"
-                  class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
-                />
+                {#if isAux}
+                  <span class="text-slate-600" title="Per-zone flow checks only apply to standard irrigation zones">—</span>
+                {:else}
+                  <input
+                    type="number"
+                    min={0}
+                    max={200}
+                    step="0.5"
+                    placeholder="Off"
+                    value={z.expected_flow_lpm ?? ''}
+                    oninput={(e) => {
+                      const raw = (e.currentTarget as HTMLInputElement).value.trim();
+                      const parsed = Number(raw);
+                      z.expected_flow_lpm = raw === '' || !Number.isFinite(parsed) || parsed <= 0 ? null : parsed;
+                    }}
+                    aria-label="Expected flow L/min"
+                    class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
+                  />
+                {/if}
               </td>
               <td class="py-2 pr-2">
-                <div class="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={-120}
-                    max={120}
-                    bind:value={z.master_on_offset_secs}
-                    aria-label="Master valve on offset seconds"
-                    class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
-                  />
-                  <span class="text-slate-500">/</span>
-                  <input
-                    type="number"
-                    min={-120}
-                    max={120}
-                    bind:value={z.master_off_offset_secs}
-                    aria-label="Master valve off offset seconds"
-                    class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
-                  />
-                </div>
+                {#if isAux}
+                  <span class="text-slate-600" title="Configure lead/lag offsets on each standard irrigation zone">—</span>
+                {:else}
+                  <div class="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={-120}
+                      max={120}
+                      bind:value={z.master_on_offset_secs}
+                      aria-label="Master valve on offset seconds"
+                      class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
+                    />
+                    <span class="text-slate-500">/</span>
+                    <input
+                      type="number"
+                      min={-120}
+                      max={120}
+                      bind:value={z.master_off_offset_secs}
+                      aria-label="Master valve off offset seconds"
+                      class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
+                    />
+                  </div>
+                {/if}
               </td>
               <td class="py-2 text-center">
-                <input type="checkbox" bind:checked={z.ignore_weather} aria-label="Ignore weather" />
+                {#if isAux}
+                  <span class="text-slate-600">—</span>
+                {:else}
+                  <input type="checkbox" bind:checked={z.ignore_weather} aria-label="Ignore weather" />
+                {/if}
               </td>
               <td class="py-2 text-center">
-                <input type="checkbox" bind:checked={z.ignore_rain_sensor} aria-label="Ignore rain sensor" />
+                {#if isAux}
+                  <span class="text-slate-600">—</span>
+                {:else}
+                  <input type="checkbox" bind:checked={z.ignore_rain_sensor} aria-label="Ignore rain sensor" />
+                {/if}
               </td>
               <td class="py-2 text-center">
                 <input type="checkbox" bind:checked={z.enabled} aria-label="Enable zone" />
