@@ -500,7 +500,7 @@
             <p class="mt-0.5 text-[11px] text-rose-200/90">{updater.state.reason}</p>
             {#if !updater.token_configured}
               <p class="mt-1 text-[11px] text-slate-400">
-                Tip: If updates are hosted in a private repository, configure <code class="font-mono text-slate-300">SPRINKLRS_GITHUB_TOKEN</code> in the service environment.
+                Tip: If you hit GitHub API rate limits on a shared IP (or run a private fork), you can optionally set <code class="font-mono text-slate-300">SPRINKLRS_GITHUB_TOKEN</code> in <code class="font-mono text-slate-300">/etc/sprinklrs/env</code>.
               </p>
             {/if}
           </div>

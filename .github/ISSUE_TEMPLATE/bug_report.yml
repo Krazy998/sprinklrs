@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a bug in sprinklrs firmware, Web UI, installer, or Home Assistant integration
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: sprinklrs Version
+      placeholder: e.g. v0.1.8
+    validations:
+      required: true
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware / Mode
+      options:
+        - Raspberry Pi 4 + OSPi (64-bit aarch64)
+        - Raspberry Pi 4 + OSPi (32-bit armv7l)
+        - Raspberry Pi 3 / 5 + OSPi
+        - Dry-Run Simulator (non-Pi host)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Go to ...
+        2. Click ...
+        3. Observe ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (optional)
+      description: Output from `journalctl -u sprinklrs -n 50` or browser console errors.
+      render: text

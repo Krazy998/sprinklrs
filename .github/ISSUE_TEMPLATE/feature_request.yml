@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest a new feature, sensor, or UI improvement for sprinklrs
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or use case does this solve?
+      description: Describe what you're trying to accomplish with your irrigation setup.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How would you like it to work in the Web UI, scheduler, or Home Assistant?
+    validations:
+      required: true

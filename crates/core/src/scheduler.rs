@@ -1408,12 +1408,16 @@ mod tests {
             temp_min_c: 14.0,
             wind_max_kph: 10.0,
         }];
+        let policy = WeatherPolicy {
+            enabled: true,
+            ..WeatherPolicy::default()
+        };
         let preview = preview_7_days(
             d0,
             &[z1],
             &[prog],
             0,
-            &WeatherPolicy::default(),
+            &policy,
             &BlackoutWindow::default(),
             100,
             &forecasts,

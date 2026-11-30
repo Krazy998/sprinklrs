@@ -26,9 +26,9 @@ flowchart TD
 - **Multi-layered fail-safe**: `Drop` pulls `OE=HIGH` and shifts out zeros; `[profile.release]` retains `panic = "unwind"`; graceful `SIGTERM`/`SIGINT` triggers `emergency_all_off()`; systemd watchdog restarts hung processes.
 
 ### `crates/updater` (`sprinklrs-updater`)
-- Polls `Krazy998/sprinklrs` GitHub Releases (supporting a read-only fine-grained PAT while the repo is private).
+- Polls `Krazy998/sprinklrs` GitHub Releases (with optional `SPRINKLRS_GITHUB_TOKEN` support for private forks or higher API rate limits) and caches structured release notes for the in-app **What's New** drawer.
 - Verifies SHA-256 and Ed25519 signature via `ring` against `RELEASE_PUBLIC_KEY_HEX` baked into the binary at compile time.
-- Refuses to swap or restart while any valve is active (`DeferredValvesActive`), stages alongside the running binary (with `EXDEV` fallback), retains `.prev` backup for atomic rollback, and triggers clean systemd restart (`NOTIFY_SOCKET`).
+- Refuses to swap or restart while any valve is active (`DeferredValvesActive`), stages alongside the running binary (with `EXDEV` fallback), retains `.prev` + `.prev.version` metadata for versioned rollback, and triggers clean systemd restart (`NOTIFY_SOCKET`).
 
 ### `crates/server` (`sprinklrs-server` -> `sprinklrs`)
 - Single binary entrypoint combining:

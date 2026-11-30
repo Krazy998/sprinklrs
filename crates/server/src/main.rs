@@ -53,7 +53,7 @@ struct Cli {
     #[arg(long, env = "SPRINKLRS_BOARDS")]
     boards: Option<usize>,
 
-    /// Optional fine-grained read-only GitHub PAT for private repo release updates.
+    /// Optional GitHub token for private forks or higher GitHub API rate limits.
     #[arg(long, env = "SPRINKLRS_GITHUB_TOKEN")]
     github_token: Option<String>,
 

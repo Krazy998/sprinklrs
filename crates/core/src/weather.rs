@@ -36,7 +36,7 @@ pub struct WeatherPolicy {
 impl Default for WeatherPolicy {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             latitude: -33.8688,
             longitude: 151.2093,
             baseline_eto_mm: 4.5,
@@ -350,7 +350,10 @@ mod tests {
 
     #[test]
     fn scales_by_eto_and_respects_all_guards() {
-        let policy = WeatherPolicy::default();
+        let policy = WeatherPolicy {
+            enabled: true,
+            ..WeatherPolicy::default()
+        };
 
         assert_eq!(
             evaluate_weather(

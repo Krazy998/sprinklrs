@@ -1,6 +1,6 @@
-//! GitHub-only signed auto-updater for `Krazy998/sprinklrs`.
+//! GitHub Releases signed auto-updater for `Krazy998/sprinklrs`.
 //!
-//! Polls GitHub Releases (supporting a read-only fine-grained PAT while the repo is private),
+//! Polls GitHub Releases (with optional GitHub token support for private forks or higher API rate limits),
 //! verifies SHA-256 and an Ed25519 signature against a baked-in public key, defers restarts
 //! while any valve is active, and performs atomic binary swap with rollback support.
 
@@ -23,7 +23,7 @@ pub const RELEASE_PUBLIC_KEY_HEX: &str =
 #[derive(Debug, Clone)]
 pub struct UpdaterConfig {
     pub repo: String,
-    /// Optional fine-grained read-only GitHub PAT (`Contents: Read`) required while private.
+    /// Optional GitHub token for private forks or higher GitHub API rate limits.
     pub github_token: Option<String>,
     pub check_interval_secs: u64,
 }

@@ -13,6 +13,8 @@ use crate::{ReleaseInfo, UpdaterConfig};
 pub enum UpdaterError {
     #[error("HTTP error contacting GitHub Releases: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("GitHub API rate limit reached (HTTP {status}); try again later or set optional SPRINKLRS_GITHUB_TOKEN")]
+    RateLimited { status: u16 },
     #[error("no release asset found for target `{target}`")]
     AssetNotFound { target: String },
     #[error("artifact verification failed: {0}")]
@@ -91,7 +93,21 @@ pub async fn fetch_latest_release(config: &UpdaterConfig) -> Result<ReleaseInfo,
         }
     }
 
-    let release: GhRelease = req.send().await?.error_for_status()?.json().await?;
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0"))
+    {
+        return Err(UpdaterError::RateLimited {
+            status: status.as_u16(),
+        });
+    }
+    let release: GhRelease = resp.error_for_status()?.json().await?;
     let target = current_target_triple();
     let bin_name = format!("sprinklrs-{target}");
     let sha_name = format!("{bin_name}.sha256");

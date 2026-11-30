@@ -6,7 +6,7 @@
 #  Features:
 #    - Proxmox Community Scripts style interactive menu (whiptail + ANSI fallback)
 #    - Detects running/installed OpenSprinkler Firmware and safely stops/removes it
-#    - Downloads signed ARM64/ARMv7 release binary from GitHub Releases (supports PAT)
+#    - Downloads signed ARM64/ARMv7 release binary from GitHub Releases
 #    - Verifies SHA-256 checksum & Ed25519 release signature
 #    - Configures hardened non-root `sprinkler` user, `gpio` group, and systemd watchdog
 # ==============================================================================
@@ -302,7 +302,7 @@ configure_options() {
   mode=$(ui_menu "Installation Mode" \
     "Choose installation configuration for ${APP_NAME}:" \
     "default"  "Default Settings (non-root user, port 8080, 1 OSPi board, live GPIO)" \
-    "advanced" "Advanced Settings (custom port, expansion boards, Dry-Run, GitHub PAT)") || exit 0
+    "advanced" "Advanced Settings (custom port, expansion boards, Dry-Run simulator)") || exit 0
 
   if [[ "$mode" == "advanced" ]]; then
     BIND_PORT=$(ui_input "HTTP Server Port" \
@@ -323,15 +323,6 @@ configure_options() {
       "gpio"   "Live OSPi 74HC595 GPIO Hardware (Recommended for Raspberry Pi)" \
       "dryrun" "Dry-Run Simulator (No physical valves energized — safe for testing)") || exit 0
     [[ "$hw_mode" == "dryrun" ]] && DRY_RUN="true" || DRY_RUN="false"
-
-    if ui_yesno "GitHub Token (Private Repo / Auto-Updater)" \
-      "Configure a read-only fine-grained GitHub PAT (Contents: Read-only on ${REPO})?\n\nRequired while the repository is private for downloading releases & auto-updates." \
-      "$( [[ -n "$GITHUB_TOKEN" ]] && echo false || echo false )"; then
-      local entered
-      entered=$(ui_password "GitHub Fine-Grained PAT" \
-        "Paste your read-only GitHub PAT (leave blank to keep existing):") || true
-      [[ -n "$entered" ]] && GITHUB_TOKEN="$entered"
-    fi
   else
     # Check if /dev/gpiomem exists; if missing, offer dry-run cleanly
     if [[ ! -e /dev/gpiomem ]]; then
@@ -365,18 +356,31 @@ download_and_verify_binary() {
   http_code="$(echo "$resp" | tail -n1)"
   body="$(echo "$resp" | sed '$d')"
 
-  # If 404/401/403 and no token provided yet, prompt for private-repo PAT
-  if [[ "$http_code" != "200" && -z "$GITHUB_TOKEN" ]]; then
-    msg_warn "GitHub Releases returned HTTP ${http_code} (repository may be private)."
-    GITHUB_TOKEN=$(ui_password "Private Repository Access" \
-      "Enter a read-only fine-grained GitHub PAT (Contents: Read-only on ${REPO}) to download the latest release:") || die "Cancelled."
-    resp="$(fetch_release_json)"
-    http_code="$(echo "$resp" | tail -n1)"
-    body="$(echo "$resp" | sed '$d')"
+  # Handle GitHub API rate limiting (403) or private-fork access (401/404) gracefully
+  if [[ "$http_code" == "403" && -z "$GITHUB_TOKEN" ]]; then
+    msg_warn "GitHub API returned HTTP 403 (unauthenticated rate limit may be reached on this IP)."
+    if ui_yesno "GitHub API Rate Limit" \
+      "GitHub returned HTTP 403 (API rate limit). Would you like to provide a GitHub token to retry now?" true; then
+      GITHUB_TOKEN=$(ui_password "Optional GitHub Token" \
+        "Enter a GitHub Personal Access Token to retry downloading the latest release:") || die "Cancelled."
+      resp="$(fetch_release_json)"
+      http_code="$(echo "$resp" | tail -n1)"
+      body="$(echo "$resp" | sed '$d')"
+    fi
+  elif [[ ( "$http_code" == "401" || "$http_code" == "404" ) && -z "$GITHUB_TOKEN" ]]; then
+    msg_warn "GitHub Releases returned HTTP ${http_code} for ${REPO}."
+    if ui_yesno "Release Not Accessible" \
+      "GitHub returned HTTP ${http_code}. If you are installing from a private fork, provide a read-only GitHub PAT to retry?" true; then
+      GITHUB_TOKEN=$(ui_password "GitHub Token (Private Fork)" \
+        "Enter a read-only GitHub PAT for ${REPO}:") || die "Cancelled."
+      resp="$(fetch_release_json)"
+      http_code="$(echo "$resp" | tail -n1)"
+      body="$(echo "$resp" | sed '$d')"
+    fi
   fi
 
   if [[ "$http_code" != "200" ]]; then
-    die "Failed to fetch latest release from GitHub (HTTP ${http_code}). Check your PAT or ensure a v* release tag has been published."
+    die "Failed to fetch latest release from GitHub (HTTP ${http_code}). Ensure internet access and a published release on ${REPO}."
   fi
 
   local bin_name="sprinklrs-${TARGET_TRIPLE}"
@@ -475,7 +479,15 @@ install_binary_and_service() {
   fi
 
   if [[ -f "${INSTALL_DIR}/sprinklrs" ]]; then
+    local prev_ver
+    prev_ver="$("${INSTALL_DIR}/sprinklrs" --version 2>/dev/null | awk '{print $2}' || true)"
     cp -a "${INSTALL_DIR}/sprinklrs" "${INSTALL_DIR}/sprinklrs.prev"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/sprinklrs.prev"
+    if [[ -n "$prev_ver" ]]; then
+      [[ "$prev_ver" == v* ]] || prev_ver="v${prev_ver}"
+      printf '%s\n' "$prev_ver" > "${INSTALL_DIR}/sprinklrs.prev.version"
+      chown "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/sprinklrs.prev.version"
+    fi
   fi
   install -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STAGED_BINARY" "${INSTALL_DIR}/sprinklrs"
   ln -sf "${INSTALL_DIR}/sprinklrs" /usr/local/bin/sprinklrs
