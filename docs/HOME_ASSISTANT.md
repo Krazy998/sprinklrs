@@ -26,34 +26,36 @@ Because **Total Water Metered** publishes `device_class: water` and `state_class
 
 ---
 
-## Zero-Config Lovelace Dashboard Card (`sprinklrs-card.js`)
+## Zero-Config Lovelace Dashboard Card (`Krazy998/sprinklrs-card`)
 
-The included [homeassistant/sprinklrs-card.js](../homeassistant/sprinklrs-card.js) is a single-file, zero-dependency custom Lovelace card that **automatically maps every valve, sensor, switch, number, button, and firmware entity** simply by pointing it at your `sprinklrs Irrigation Controller` device (or even leaving `device_id` blank to auto-detect it!).
+The companion Lovelace card lives in its own HACS-compatible repository at **[Krazy998/sprinklrs-card](https://github.com/Krazy998/sprinklrs-card)**. It is a single-file, zero-dependency custom card that **automatically maps every valve, sensor, switch, number, button, and firmware entity** simply by pointing it at your `sprinklrs Irrigation Controller` device (or leaving `device_id` blank to auto-detect it).
 
-### 1. Copy the Card to Home Assistant
-Place [homeassistant/sprinklrs-card.js](../homeassistant/sprinklrs-card.js) in your Home Assistant `/config/www/` directory:
+### Option A — Install via HACS (Recommended)
 
-```bash
-# On Home Assistant OS / Supervised (adjust path if using Container/Core)
-mkdir -p /config/www
-curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/homeassistant/sprinklrs-card.js \
-  -o /config/www/sprinklrs-card.js
-```
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Krazy998&repository=sprinklrs-card&category=plugin)
 
-### 2. Register as a Dashboard Resource
-1. In Home Assistant, go to **Settings → Dashboards → ⋮ (top right) → Resources**.
-2. Click **Add Resource**:
+1. Click **Open in HACS** above (or add `https://github.com/Krazy998/sprinklrs-card` under **HACS → ⋮ → Custom repositories** with category **Dashboard**).
+2. Download **sprinklrs Irrigation Controller Card** and refresh your browser (`Ctrl+Shift+R`).
+
+### Option B — Manual Install
+1. Download `sprinklrs-card.js` into `/config/www/`:
+   ```bash
+   mkdir -p /config/www
+   curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs-card/main/sprinklrs-card.js \
+     -o /config/www/sprinklrs-card.js
+   ```
+2. In Home Assistant, go to **Settings → Dashboards → ⋮ (top right) → Resources → Add Resource**:
    - **URL**: `/local/sprinklrs-card.js`
    - **Resource type**: **JavaScript Module**
 3. Refresh your browser (`Ctrl+Shift+R`).
 
-### 3. Add the Card (Visual Picker — No YAML Required)
+### Add the Card (Visual Picker — No YAML Required)
 1. Edit any Dashboard → **Add Card** → search for **sprinklrs Irrigation Controller**.
-2. Optionally pick your **sprinklrs Device** from the MQTT device dropdown (or leave it empty to auto-detect), set your preferred Title and Columns (`2` or `3`), and click **Save**.
+2. Optionally pick your **sprinklrs Device** from the MQTT device dropdown (or leave it empty to auto-detect), set your preferred Title and Columns (`1–4`), and click **Save**.
 
 Or via minimal YAML:
 ```yaml
 type: custom:sprinklrs-card
-title: Irrigation
+title: Sprinklers
 columns: 2
 ```

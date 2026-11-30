@@ -36,9 +36,6 @@ jobs:
         run: npm run check
       - name: Build embedded PWA bundle
         run: npm run build
-      - name: Syntax-check Home Assistant Lovelace card
-        working-directory: .
-        run: node --check homeassistant/sprinklrs-card.js
       - name: Syntax-check installer & release scripts
         working-directory: .
         run: |

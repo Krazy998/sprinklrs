@@ -17,7 +17,7 @@ An ultra-lightweight, fail-safe sprinkler controller written in pure Rust for **
 - **Flexible irrigation scheduling** — Weekly, interval, odd/even, and NOAA sunrise/sunset schedules; multiple start times & intra-day repeats (germination mode); cycle-and-soak; watering blackout windows; global manual water scale (`10%–200%`); master valve lead/lag offsets; sequential & concurrent groups; ad-hoc run-once sequences; 1-click yard **Walk-Test**; and persistent standby / rain delay across reboots.
 - **Predictive smart weather (Open-Meteo, free / no API key)** — FAO-56 ETo watering scaling, **past-48h rainfall credit** with clear skip visibility, pre-rain forecast skip, freeze/wind/heatwave guards, and a 7-day local-timezone schedule preview.
 - **GPIO sensors & analytics** — Debounced rain & soil sensors, interrupt-driven pulse flow meter (configurable pulses/L, idle leak alarm, burst shutoff, and per-zone expected flow anomaly detection), local-TZ runtime & water cost charts, zone run history, and CSV export.
-- **Native Home Assistant integration** — MQTT Auto-Discovery (auth + TLS) exposing `valve`, `switch`, `button`, `number`, `sensor` (including **Water / Energy Dashboard** `total_increasing` liters), `binary_sensor`, and `update` entities—plus a zero-config custom Lovelace card ([homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js)).
+- **Native Home Assistant integration** — MQTT Auto-Discovery (auth + TLS) exposing `valve`, `switch`, `button`, `number`, `sensor` (including **Water / Energy Dashboard** `total_increasing` liters), `binary_sensor`, and `update` entities—plus a HACS-installable zero-config Lovelace card ([Krazy998/sprinklrs-card](https://github.com/Krazy998/sprinklrs-card)).
 - **Security & verified auto-updates** — Argon2id `HttpOnly` session auth, in-app password rotation + `--reset-admin` recovery, optional HTTPS (self-signed or custom PEM), JSON config backup/restore, and signed GitHub Releases verified via **SHA-256 + Ed25519** (`ring`) with an inline **What's New** changelog, idle-valve deferral, and versioned rollback.
 
 ---
@@ -85,7 +85,7 @@ See the full **[Installation Guide](docs/INSTALL.md)** for advanced options, man
 
 ## Home Assistant Integration
 
-`sprinklrs` integrates natively with Home Assistant via **MQTT Auto-Discovery** (no custom HACS backend required) and ships with a zero-config custom Lovelace card ([homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js)).
+`sprinklrs` integrates natively with Home Assistant via **MQTT Auto-Discovery** (no custom HACS backend required) and has a dedicated HACS-compatible zero-config Lovelace card at **[Krazy998/sprinklrs-card](https://github.com/Krazy998/sprinklrs-card)**.
 
 <p align="left">
   <img src="docs/images/ha-card.png" alt="sprinklrs Home Assistant Lovelace Card" width="520" />
@@ -97,20 +97,12 @@ See the full **[Installation Guide](docs/INSTALL.md)** for advanced options, man
 3. Enable MQTT, enter your broker host/port (plus username/password and optional TLS/CA cert), and click **Save MQTT Settings**.
 4. A **`sprinklrs Irrigation Controller`** device appears automatically under **Settings → Devices & Services → MQTT** with all enabled zone `valve` entities, `switch`, `button`, `number`, `sensor` (including **Total Water Metered** with `device_class: water` & `state_class: total_increasing` for the HA **Energy / Water Dashboard**), `binary_sensor`, and `update` entities.
 
-### 2. Install the Zero-Config Lovelace Card
-Download [homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js) into your Home Assistant `/config/www/` directory:
+### 2. Install the Zero-Config Lovelace Card via HACS
 
-```bash
-mkdir -p /config/www
-curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/homeassistant/sprinklrs-card.js \
-  -o /config/www/sprinklrs-card.js
-```
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Krazy998&repository=sprinklrs-card&category=plugin)
 
-Then register and add it in Home Assistant:
-1. Go to **Settings → Dashboards → ⋮ (top right) → Resources → Add Resource**:
-   - **URL:** `/local/sprinklrs-card.js`
-   - **Resource type:** **JavaScript Module**
-2. Hard-refresh your browser (`Ctrl+Shift+R`).
+1. Click **Open in HACS** above (or in HACS go to **⋮ → Custom repositories**, add `https://github.com/Krazy998/sprinklrs-card` as category **Dashboard**).
+2. Download **sprinklrs Irrigation Controller Card** and refresh your browser (`Ctrl+Shift+R`).
 3. Edit any dashboard → **Add Card** → search for **sprinklrs Irrigation Controller** (automatically discovers your `sprinklrs` device—no YAML needed), or paste:
 
 ```yaml
@@ -119,7 +111,7 @@ title: Sprinklers
 columns: 2
 ```
 
-See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) for the complete auto-discovered entity reference and Water Dashboard setup.
+See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) for the complete auto-discovered entity reference, manual card install fallback, and Water Dashboard setup.
 
 ---
 
