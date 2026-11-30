@@ -28,7 +28,7 @@ getrandom = "0.4"
 hex = "0.4"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
-jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
+jiff = { version = "1.0", features = ["serde", "tzdb-bundle-always"] }
 mime_guess = "2"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
