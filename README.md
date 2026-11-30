@@ -4,68 +4,104 @@
 [![Release](https://img.shields.io/github/v/release/Krazy998/sprinklrs)](https://github.com/Krazy998/sprinklrs/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
-Ultra-lightweight pure-Rust sprinkler controller for Raspberry Pi (OSPi), built as a modern, fail-safe replacement for OpenSprinkler Firmware.
+An ultra-lightweight, fail-safe sprinkler controller written in pure Rust for **Raspberry Pi (OSPi)**—built as a modern, single-binary replacement for OpenSprinkler Firmware with zero runtime dependencies.
 
-## Highlights
+![sprinklrs Dashboard](docs/images/dashboard.jpg)
 
-- **Single ARM64 / ARMv7 binary** — zero runtime dependencies (bundled SQLite in WAL mode, pure-Rust TLS via `rustls`/`rcgen`/`ring`, `jiff` DST-aware timezone handling, embedded Svelte 5 + Tailwind v4 PWA with Dark & Light themes via `rust-embed`).
-- **OSPi 74HC595 hardware driver** — supports 1–9 chained boards (8–72 stations, live resizable), 15 µs setup/hold shift timing with 10 s EMI refresh, rising-edge solenoid stagger to prevent 24VAC transformer brownouts, `Drop`/signal fail-safe pulling `OE=HIGH`, hard per-zone max-runtime fuses, dedicated Master Valve / Pump Start status indicators, and a Dry-Run simulator mode.
-- **Full irrigation scheduler** — weekly / interval / odd-even / sunrise-sunset schedules, multiple start times & intra-day repeats (germination mode), cycle-and-soak, watering blackout windows (water restrictions), global manual water scale (`10%–200%`), master valve lead/lag offsets, sequential & concurrent groups, custom run-once sequences, 1-click yard walk-test, persistent standby/rain-delay across reboots, debounced rain/soil sensors, and interrupt-driven pulse flow sensing (configurable pulses/L, idle leak, burst cutoff, and per-zone expected flow anomaly detection).
-- **Predictive smart weather** — free Open-Meteo FAO-56 ETo scaling (opt-in after entering your coordinates), **past 48 h rainfall credit (`past_days=2`)** with clear skip reasons, pre-rain forecast skip, wind/freeze/heatwave guards, and 7-day local-timezone preview.
-- **Security & Operations** — Argon2id `HttpOnly` session cookies, in-app password change + `--reset-admin` CLI recovery, optional HTTPS (auto-generated persistent self-signed ECDSA cert or custom PEM upload), one-click JSON config backup & restore, local-TZ analytics with run history, CSV export & water cost estimator, and live activity log.
-- **Native Home Assistant integration** — MQTT Auto-Discovery (username/password + TLS) with `valve`, `switch`, `button`, `number`, `sensor` (including **Energy / Water Dashboard** `total_increasing` liters), `binary_sensor`, and `update` entities + zero-config custom Lovelace card ([homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js)).
-- **Signed auto-updater** — SHA-256 + Ed25519 signature verification (`ring`) against a baked-in public key, inline **What's New** changelog viewer, idle-valve restart deferral, EXDEV-safe atomic binary swap, automatic systemd restart, and versioned one-click rollback.
+---
 
-## Raspberry Pi One-Line Install
+## Key Features
 
-See the full **[Raspberry Pi Installation Guide](docs/INSTALL.md)** for OpenSprinkler migration/conflict handling, non-root systemd hardening details, and day-2 operations:
+- **Single ARM64 / ARMv7 binary** — Bundled SQLite (WAL mode), pure-Rust HTTPS (`rustls`/`rcgen`/`ring`), DST-aware timezones (`jiff`), and an embedded offline-first Svelte 5 + Tailwind PWA with **Dark & Light themes**.
+- **OSPi 74HC595 hardware & fail-safes** — Supports 1–9 chained boards (8–72 stations, live resizable), 15 µs shift timing with 10 s EMI refresh, rising-edge solenoid stagger (prevents 24VAC transformer brownouts), `Drop`/signal fail-safe pulling `OE=HIGH`, hard per-zone max-runtime fuses, dedicated **Master Valve / Pump Start** indicators, and a `--dry-run` simulator.
+- **Flexible irrigation scheduling** — Weekly, interval, odd/even, and NOAA sunrise/sunset schedules; multiple start times & intra-day repeats (germination mode); cycle-and-soak; watering blackout windows; global manual water scale (`10%–200%`); master valve lead/lag offsets; sequential & concurrent groups; ad-hoc run-once sequences; 1-click yard **Walk-Test**; and persistent standby / rain delay across reboots.
+- **Predictive smart weather (Open-Meteo, free / no API key)** — FAO-56 ETo watering scaling, **past-48h rainfall credit** with clear skip visibility, pre-rain forecast skip, freeze/wind/heatwave guards, and a 7-day local-timezone schedule preview.
+- **GPIO sensors & analytics** — Debounced rain & soil sensors, interrupt-driven pulse flow meter (configurable pulses/L, idle leak alarm, burst shutoff, and per-zone expected flow anomaly detection), local-TZ runtime & water cost charts, zone run history, and CSV export.
+- **Native Home Assistant integration** — MQTT Auto-Discovery (auth + TLS) exposing `valve`, `switch`, `button`, `number`, `sensor` (including **Water / Energy Dashboard** `total_increasing` liters), `binary_sensor`, and `update` entities—plus a zero-config custom Lovelace card ([homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js)).
+- **Security & verified auto-updates** — Argon2id `HttpOnly` session auth, in-app password rotation + `--reset-admin` recovery, optional HTTPS (self-signed or custom PEM), JSON config backup/restore, and signed GitHub Releases verified via **SHA-256 + Ed25519** (`ring`) with an inline **What's New** changelog, idle-valve deferral, and versioned rollback.
+
+---
+
+## Screenshots
+
+### 7-Day Weather-Adjusted Schedule Preview
+*FAO-56 ETo scaling, 48-hour rainfall credit, and transparent skip reasons before runs happen:*
+
+![7-Day Weather-Adjusted Schedule Preview](docs/images/preview-7day.png)
+
+### Water & Runtime Analytics
+*Local-timezone daily runtime charts, per-zone breakdown, water cost estimation, run history, and CSV export:*
+
+![Water & Runtime Analytics](docs/images/analytics.jpg)
+
+---
+
+## Installation (Raspberry Pi + OSPi)
+
+### Prerequisites
+- **Hardware:** Raspberry Pi 4 (or Pi 3 / 5) with an OpenSprinkler Pi (OSPi) 74HC595 board (+ optional chained 8/16-station expansion boards).
+- **OS:** Raspberry Pi OS Lite 64-bit (`aarch64`, recommended) or 32-bit (`armv7l`).
+
+### One-Line Interactive Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/deploy/install.sh | sudo bash
 ```
 
-## Workspace Layout
+The interactive TUI installer automatically:
+1. Detects your Pi architecture (`aarch64` or `armv7l`) and checks for `/dev/gpiomem`.
+2. Detects any existing **OpenSprinkler Firmware** installation (offering to safely stop, back up `nvm.dat`, and disable/remove it so GPIO pins `22/27/4/17` and port `8080` don't clash).
+3. Downloads the latest signed release binary and verifies its **SHA-256** checksum and **Ed25519** signature.
+4. Creates a hardened, non-root `sprinkler` system user (with `gpio` group access, `ProtectSystem=strict`, `NoNewPrivileges=true`, `MemoryMax=128M`, and a 30 s systemd watchdog) and starts `sprinklrs.service`.
 
-```text
-sprinklrs/
-├── crates/
-│   ├── core/       # Domain models, scheduler, safety fuses, weather ETo engine, SQLite WAL store
-│   ├── hardware/   # OSPi 74HC595 driver, Dry-Run simulator, debounced & pulse flow sensors
-│   ├── updater/    # GitHub Releases poller, SHA-256 + Ed25519 (ring) verifier, atomic swap/rollback
-│   └── server/     # `sprinklrs` binary: CLI, Axum HTTP/HTTPS+WS API, embedded PWA, MQTT bridge
-├── web/            # Offline-first Svelte 5 + Vite + Tailwind CSS PWA (Dark & Light themes)
-├── homeassistant/  # Zero-config custom Lovelace card (`sprinklrs-card.js`)
-├── deploy/         # Interactive TUI installer + hardened non-root systemd service & watchdog
-├── scripts/        # Ed25519 release signing & automated GitHub Release notes generator
-└── docs/           # Install guide, architecture, hardware safety, Home Assistant MQTT, release signing
-```
+### First-Run Setup
+1. Open `http://<raspberry-pi-ip>:8080` in your browser (or install it as a PWA on your phone).
+2. Create your administrator password on the first-run setup screen.
+3. Open **Settings** to configure:
+   - **OSPi Expansion Boards** (`8–72` stations), zone names/categories, any **Master Valve** or **Pump Start** station, and **Max Fuse (s)** limits.
+   - **Weather & Timezone** — enter your latitude/longitude, confirm timezone (`Auto` tracks your Pi's OS timezone with DST), and enable **Smart Weather ETo Scaling** (disabled by default until you enter your location).
+   - *(Optional)* **GPIO Sensors & Pulse Flow Meter**, **HTTPS / TLS**, and **Home Assistant MQTT Auto-Discovery**.
+4. Open the **System** tab to inspect live OSPi 74HC595 GPIO pins, shift-register bitmasks, Pi telemetry, activity logs, and **Software Updates**.
 
-## Quick Start (Local Dry-Run)
-
-No Raspberry Pi or GPIO hardware is required to run and explore the full controller locally:
+### Common Operations
 
 ```bash
-# 1. Build the embedded frontend
-npm --prefix web install
-npm --prefix web run build
+# View live status & logs
+sudo systemctl status sprinklrs
+sudo journalctl -u sprinklrs -f
 
-# 2. Run tests & lint
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+# Reset forgotten admin password (returns Web UI to first-run setup)
+sudo systemctl stop sprinklrs \
+  && sudo -u sprinkler /opt/sprinklrs/sprinklrs --data-dir /var/lib/sprinklrs --reset-admin \
+  && sudo systemctl start sprinklrs
 
-# 3. Launch in Dry-Run simulator mode (no physical valves energized)
-cargo run --bin sprinklrs -- --dry-run --bind 127.0.0.1:8080
+# Re-run the interactive manager to update, inspect status, or uninstall cleanly
+curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/deploy/install.sh | sudo bash
 ```
+
+See the full **[Installation Guide](docs/INSTALL.md)** for advanced options, manual systemd configuration, and private-fork settings.
+
+---
+
+## Home Assistant Integration
+
+Enable **Home Assistant MQTT Auto-Discovery** in **Settings**, point it at your Mosquitto / HA broker (username/password + optional TLS), and every enabled zone, sensor, safety button, water total (`total_increasing`), and firmware update entity appears automatically in Home Assistant.
+
+Drop [homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js) into your HA `www/` folder for a zero-config Lovelace controller card—see [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md).
+
+---
 
 ## Hardware Safety Notice
 
-`sprinklrs` drives 24VAC irrigation solenoids via OSPi shift-register hardware. While the controller includes multiple fail-safes (hardware `Drop` / signal shutdown, per-zone max-runtime fuses, solenoid stagger, and optional flow burst cutoffs), always test your wiring and station mapping using `--dry-run` or **Walk-Test** with supervision before leaving schedules unattended. This software is provided under the [MIT License](LICENSE) "as is", without warranty.
+`sprinklrs` drives 24VAC irrigation solenoids via OSPi shift-register hardware. While the controller includes multiple layers of protection (hardware `Drop` / signal shutdown, per-zone max-runtime fuses, solenoid stagger, and optional flow burst shutoffs), always verify your wiring and zone mapping with `--dry-run` or **Walk-Test** under supervision before leaving schedules unattended. This software is provided under the [MIT License](LICENSE) "as is", without warranty.
+
+---
 
 ## Documentation & Community
 
 - [Raspberry Pi Installation Guide](docs/INSTALL.md)
-- [Architecture](docs/ARCHITECTURE.md)
 - [Hardware & Fail-Safe Design](docs/HARDWARE.md)
-- [Home Assistant MQTT Auto-Discovery](docs/HOME_ASSISTANT.md)
+- [Home Assistant MQTT & Lovelace Card](docs/HOME_ASSISTANT.md)
+- [Architecture](docs/ARCHITECTURE.md)
 - [Release Signing & Verified Auto-Updater](docs/RELEASE_SIGNING.md)
-- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
+- [Contributing & Local Dry-Run Development](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
