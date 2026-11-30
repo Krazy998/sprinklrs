@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "jiff",
  "reqwest",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-hardware"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rppal",
  "sprinklrs-core",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "sprinklrs-updater"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hex",
  "reqwest",
