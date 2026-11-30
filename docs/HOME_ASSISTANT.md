@@ -36,7 +36,8 @@ Place [homeassistant/sprinklrs-card.js](../homeassistant/sprinklrs-card.js) in y
 ```bash
 # On Home Assistant OS / Supervised (adjust path if using Container/Core)
 mkdir -p /config/www
-# Copy homeassistant/sprinklrs-card.js to /config/www/sprinklrs-card.js
+curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/homeassistant/sprinklrs-card.js \
+  -o /config/www/sprinklrs-card.js
 ```
 
 ### 2. Register as a Dashboard Resource

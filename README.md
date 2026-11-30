@@ -85,9 +85,41 @@ See the full **[Installation Guide](docs/INSTALL.md)** for advanced options, man
 
 ## Home Assistant Integration
 
-Enable **Home Assistant MQTT Auto-Discovery** in **Settings**, point it at your Mosquitto / HA broker (username/password + optional TLS), and every enabled zone, sensor, safety button, water total (`total_increasing`), and firmware update entity appears automatically in Home Assistant.
+`sprinklrs` integrates natively with Home Assistant via **MQTT Auto-Discovery** (no custom HACS backend required) and ships with a zero-config custom Lovelace card ([homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js)).
 
-Drop [homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js) into your HA `www/` folder for a zero-config Lovelace controller card—see [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md).
+<p align="left">
+  <img src="docs/images/ha-card.png" alt="sprinklrs Home Assistant Lovelace Card" width="520" />
+</p>
+
+### 1. Connect via MQTT Auto-Discovery
+1. Make sure the **MQTT** integration (e.g., Mosquitto broker) is enabled in Home Assistant.
+2. In the `sprinklrs` Web UI, go to **Settings → Home Assistant MQTT Auto-Discovery**.
+3. Enable MQTT, enter your broker host/port (plus username/password and optional TLS/CA cert), and click **Save MQTT Settings**.
+4. A **`sprinklrs Irrigation Controller`** device appears automatically under **Settings → Devices & Services → MQTT** with all enabled zone `valve` entities, `switch`, `button`, `number`, `sensor` (including **Total Water Metered** with `device_class: water` & `state_class: total_increasing` for the HA **Energy / Water Dashboard**), `binary_sensor`, and `update` entities.
+
+### 2. Install the Zero-Config Lovelace Card
+Download [homeassistant/sprinklrs-card.js](homeassistant/sprinklrs-card.js) into your Home Assistant `/config/www/` directory:
+
+```bash
+mkdir -p /config/www
+curl -fsSL https://raw.githubusercontent.com/Krazy998/sprinklrs/main/homeassistant/sprinklrs-card.js \
+  -o /config/www/sprinklrs-card.js
+```
+
+Then register and add it in Home Assistant:
+1. Go to **Settings → Dashboards → ⋮ (top right) → Resources → Add Resource**:
+   - **URL:** `/local/sprinklrs-card.js`
+   - **Resource type:** **JavaScript Module**
+2. Hard-refresh your browser (`Ctrl+Shift+R`).
+3. Edit any dashboard → **Add Card** → search for **sprinklrs Irrigation Controller** (automatically discovers your `sprinklrs` device—no YAML needed), or paste:
+
+```yaml
+type: custom:sprinklrs-card
+title: Sprinklers
+columns: 2
+```
+
+See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) for the complete auto-discovered entity reference and Water Dashboard setup.
 
 ---
 
