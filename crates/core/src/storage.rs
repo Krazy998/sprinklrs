@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -5,8 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AnalyticsSummary, DailyAnalytics, Program, RunLogEntry, SystemSettings, ZoneAnalytics,
-    ZoneConfig, ZoneId, ZoneRole,
+    AnalyticsSummary, DailyAnalytics, EventLogEntry, Program, RunLogEntry, SystemSettings,
+    ZoneAnalytics, ZoneCategory, ZoneConfig, ZoneId, ZoneRole,
 };
 use crate::weather::WeatherSnapshot;
 
@@ -65,12 +66,14 @@ impl Store {
                 name TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 role TEXT NOT NULL DEFAULT 'standard',
+                category TEXT NOT NULL DEFAULT 'lawn',
                 group_id INTEGER NOT NULL DEFAULT 0,
                 max_runtime_secs INTEGER NOT NULL DEFAULT 3600,
                 master_on_offset_secs INTEGER NOT NULL DEFAULT 0,
                 master_off_offset_secs INTEGER NOT NULL DEFAULT 0,
                 ignore_weather INTEGER NOT NULL DEFAULT 0,
-                ignore_rain_sensor INTEGER NOT NULL DEFAULT 0
+                ignore_rain_sensor INTEGER NOT NULL DEFAULT 0,
+                expected_flow_lpm REAL
             );
 
             CREATE TABLE IF NOT EXISTS programs (
@@ -79,6 +82,8 @@ impl Store {
                 enabled INTEGER NOT NULL DEFAULT 1,
                 cadence_json TEXT NOT NULL,
                 start_json TEXT NOT NULL,
+                extra_starts_json TEXT NOT NULL DEFAULT '[]',
+                repeat_json TEXT,
                 cycle_soak_json TEXT,
                 use_weather INTEGER NOT NULL DEFAULT 1,
                 steps_json TEXT NOT NULL
@@ -101,6 +106,15 @@ impl Store {
                 source TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_run_log_started_at ON run_log(started_at);
+
+            CREATE TABLE IF NOT EXISTS event_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                level TEXT NOT NULL,
+                category TEXT NOT NULL,
+                message TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_event_log_ts ON event_log(timestamp);
 
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +144,14 @@ impl Store {
         // Idempotent column migrations for databases created by earlier versions.
         self.ensure_column("zones", "ignore_weather", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("zones", "ignore_rain_sensor", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("zones", "category", "TEXT NOT NULL DEFAULT 'lawn'")?;
+        self.ensure_column("zones", "expected_flow_lpm", "REAL")?;
+        self.ensure_column(
+            "programs",
+            "extra_starts_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        self.ensure_column("programs", "repeat_json", "TEXT")?;
         self.ensure_column("run_log", "zone_name", "TEXT NOT NULL DEFAULT ''")?;
         Ok(())
     }
@@ -169,19 +191,21 @@ impl Store {
             let z = ZoneConfig::default_for(i);
             self.conn.execute(
                 "INSERT OR IGNORE INTO zones \
-                 (id, name, enabled, role, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (id, name, enabled, role, category, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor, expected_flow_lpm) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     z.id.0 as i64,
                     z.name,
                     z.enabled as i64,
                     z.role.as_str(),
+                    z.category.as_str(),
                     z.group_id as i64,
                     z.max_runtime_secs as i64,
                     z.master_on_offset_secs as i64,
                     z.master_off_offset_secs as i64,
                     z.ignore_weather as i64,
                     z.ignore_rain_sensor as i64,
+                    z.expected_flow_lpm,
                 ],
             )?;
         }
@@ -194,8 +218,8 @@ impl Store {
 
     pub fn list_zones_up_to(&self, max_zone_id: usize) -> Result<Vec<ZoneConfig>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, enabled, role, group_id, max_runtime_secs, \
-             master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor \
+            "SELECT id, name, enabled, role, category, group_id, max_runtime_secs, \
+             master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor, expected_flow_lpm \
              FROM zones WHERE id <= ?1 ORDER BY id ASC",
         )?;
         let limit = max_zone_id.min(i64::MAX as usize) as i64;
@@ -205,12 +229,14 @@ impl Store {
                 name: r.get(1)?,
                 enabled: r.get::<_, i64>(2)? != 0,
                 role: ZoneRole::parse(&r.get::<_, String>(3)?),
-                group_id: r.get::<_, u8>(4)?,
-                max_runtime_secs: r.get::<_, u32>(5)?,
-                master_on_offset_secs: r.get::<_, i16>(6)?,
-                master_off_offset_secs: r.get::<_, i16>(7)?,
-                ignore_weather: r.get::<_, i64>(8)? != 0,
-                ignore_rain_sensor: r.get::<_, i64>(9)? != 0,
+                category: ZoneCategory::parse(&r.get::<_, String>(4)?),
+                group_id: r.get::<_, u8>(5)?,
+                max_runtime_secs: r.get::<_, u32>(6)?,
+                master_on_offset_secs: r.get::<_, i16>(7)?,
+                master_off_offset_secs: r.get::<_, i16>(8)?,
+                ignore_weather: r.get::<_, i64>(9)? != 0,
+                ignore_rain_sensor: r.get::<_, i64>(10)? != 0,
+                expected_flow_lpm: r.get::<_, Option<f64>>(11)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -221,26 +247,30 @@ impl Store {
         for z in zones {
             tx.execute(
                 "INSERT INTO zones \
-                 (id, name, enabled, role, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 (id, name, enabled, role, category, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor, expected_flow_lpm) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
                  ON CONFLICT(id) DO UPDATE SET \
                    name=excluded.name, enabled=excluded.enabled, role=excluded.role, \
-                   group_id=excluded.group_id, max_runtime_secs=excluded.max_runtime_secs, \
+                   category=excluded.category, group_id=excluded.group_id, \
+                   max_runtime_secs=excluded.max_runtime_secs, \
                    master_on_offset_secs=excluded.master_on_offset_secs, \
                    master_off_offset_secs=excluded.master_off_offset_secs, \
                    ignore_weather=excluded.ignore_weather, \
-                   ignore_rain_sensor=excluded.ignore_rain_sensor",
+                   ignore_rain_sensor=excluded.ignore_rain_sensor, \
+                   expected_flow_lpm=excluded.expected_flow_lpm",
                 params![
                     z.id.0 as i64,
                     z.name,
                     z.enabled as i64,
                     z.role.as_str(),
+                    z.category.as_str(),
                     z.group_id as i64,
                     z.max_runtime_secs as i64,
                     z.master_on_offset_secs as i64,
                     z.master_off_offset_secs as i64,
                     z.ignore_weather as i64,
                     z.ignore_rain_sensor as i64,
+                    z.expected_flow_lpm.filter(|v| v.is_finite() && *v > 0.0),
                 ],
             )?;
         }
@@ -251,26 +281,30 @@ impl Store {
     pub fn upsert_zone(&self, z: &ZoneConfig) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO zones \
-             (id, name, enabled, role, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             (id, name, enabled, role, category, group_id, max_runtime_secs, master_on_offset_secs, master_off_offset_secs, ignore_weather, ignore_rain_sensor, expected_flow_lpm) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(id) DO UPDATE SET \
                name=excluded.name, enabled=excluded.enabled, role=excluded.role, \
-               group_id=excluded.group_id, max_runtime_secs=excluded.max_runtime_secs, \
+               category=excluded.category, group_id=excluded.group_id, \
+               max_runtime_secs=excluded.max_runtime_secs, \
                master_on_offset_secs=excluded.master_on_offset_secs, \
                master_off_offset_secs=excluded.master_off_offset_secs, \
                ignore_weather=excluded.ignore_weather, \
-               ignore_rain_sensor=excluded.ignore_rain_sensor",
+               ignore_rain_sensor=excluded.ignore_rain_sensor, \
+               expected_flow_lpm=excluded.expected_flow_lpm",
             params![
                 z.id.0 as i64,
                 z.name,
                 z.enabled as i64,
                 z.role.as_str(),
+                z.category.as_str(),
                 z.group_id as i64,
                 z.max_runtime_secs as i64,
                 z.master_on_offset_secs as i64,
                 z.master_off_offset_secs as i64,
                 z.ignore_weather as i64,
                 z.ignore_rain_sensor as i64,
+                z.expected_flow_lpm.filter(|v| v.is_finite() && *v > 0.0),
             ],
         )?;
         Ok(())
@@ -280,7 +314,7 @@ impl Store {
 
     pub fn list_programs(&self) -> Result<Vec<Program>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, enabled, cadence_json, start_json, cycle_soak_json, use_weather, steps_json \
+            "SELECT id, name, enabled, cadence_json, start_json, extra_starts_json, repeat_json, cycle_soak_json, use_weather, steps_json \
              FROM programs ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -290,21 +324,36 @@ impl Store {
                 r.get::<_, i64>(2)? != 0,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)? != 0,
-                r.get::<_, String>(7)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8)? != 0,
+                r.get::<_, String>(9)?,
             ))
         })?;
 
         let mut programs = Vec::new();
         for row in rows {
-            let (id, name, enabled, cadence_j, start_j, cs_j, use_weather, steps_j) = row?;
+            let (
+                id,
+                name,
+                enabled,
+                cadence_j,
+                start_j,
+                extra_starts_j,
+                repeat_j,
+                cs_j,
+                use_weather,
+                steps_j,
+            ) = row?;
             programs.push(Program {
                 id,
                 name,
                 enabled,
                 cadence: serde_json::from_str(&cadence_j)?,
                 start: serde_json::from_str(&start_j)?,
+                extra_starts: serde_json::from_str(&extra_starts_j).unwrap_or_default(),
+                repeat: repeat_j.as_deref().map(serde_json::from_str).transpose()?,
                 cycle_soak: cs_j.as_deref().map(serde_json::from_str).transpose()?,
                 use_weather,
                 steps: serde_json::from_str(&steps_j)?,
@@ -315,13 +364,15 @@ impl Store {
 
     pub fn create_program(&self, p: &Program) -> Result<Program, StorageError> {
         self.conn.execute(
-            "INSERT INTO programs (name, enabled, cadence_json, start_json, cycle_soak_json, use_weather, steps_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO programs (name, enabled, cadence_json, start_json, extra_starts_json, repeat_json, cycle_soak_json, use_weather, steps_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.cadence)?,
                 serde_json::to_string(&p.start)?,
+                serde_json::to_string(&p.extra_starts)?,
+                p.repeat.as_ref().map(serde_json::to_string).transpose()?,
                 p.cycle_soak.as_ref().map(serde_json::to_string).transpose()?,
                 p.use_weather as i64,
                 serde_json::to_string(&p.steps)?,
@@ -336,13 +387,15 @@ impl Store {
     pub fn update_program(&self, p: &Program) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
             "UPDATE programs SET name=?2, enabled=?3, cadence_json=?4, start_json=?5, \
-             cycle_soak_json=?6, use_weather=?7, steps_json=?8 WHERE id=?1",
+             extra_starts_json=?6, repeat_json=?7, cycle_soak_json=?8, use_weather=?9, steps_json=?10 WHERE id=?1",
             params![
                 p.id as i64,
                 p.name,
                 p.enabled as i64,
                 serde_json::to_string(&p.cadence)?,
                 serde_json::to_string(&p.start)?,
+                serde_json::to_string(&p.extra_starts)?,
+                p.repeat.as_ref().map(serde_json::to_string).transpose()?,
                 p.cycle_soak
                     .as_ref()
                     .map(serde_json::to_string)
@@ -352,6 +405,30 @@ impl Store {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn replace_all_programs(&self, programs: &[Program]) -> Result<Vec<Program>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM programs", [])?;
+        for p in programs {
+            tx.execute(
+                "INSERT INTO programs (name, enabled, cadence_json, start_json, extra_starts_json, repeat_json, cycle_soak_json, use_weather, steps_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    p.name,
+                    p.enabled as i64,
+                    serde_json::to_string(&p.cadence)?,
+                    serde_json::to_string(&p.start)?,
+                    serde_json::to_string(&p.extra_starts)?,
+                    p.repeat.as_ref().map(serde_json::to_string).transpose()?,
+                    p.cycle_soak.as_ref().map(serde_json::to_string).transpose()?,
+                    p.use_weather as i64,
+                    serde_json::to_string(&p.steps)?,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        self.list_programs()
     }
 
     pub fn delete_program(&self, id: u32) -> Result<bool, StorageError> {
@@ -432,68 +509,89 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn analytics_summary(&self, days: u32) -> Result<AnalyticsSummary, StorageError> {
+    pub fn list_run_logs_since(&self, days: u32) -> Result<Vec<RunLogEntry>, StorageError> {
         let since = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
-
-        let mut daily_stmt = self.conn.prepare(
-            "SELECT substr(started_at, 1, 10) AS day, SUM(duration_secs), SUM(flow_liters), COUNT(*) \
-             FROM run_log WHERE started_at >= ?1 GROUP BY day ORDER BY day ASC",
-        )?;
-        let daily: Vec<DailyAnalytics> = daily_stmt
-            .query_map(params![since], |r| {
-                Ok(DailyAnalytics {
-                    date: r.get(0)?,
-                    total_duration_secs: r.get::<_, i64>(1)?.max(0) as u64,
-                    total_liters: r.get::<_, f64>(2)?,
-                    runs: r.get::<_, i64>(3)?.max(0) as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut zone_stmt = self.conn.prepare(
-            "SELECT zone_id, MAX(zone_name), SUM(duration_secs), SUM(flow_liters), COUNT(*) \
-             FROM run_log WHERE started_at >= ?1 GROUP BY zone_id ORDER BY SUM(duration_secs) DESC",
-        )?;
-        let by_zone: Vec<ZoneAnalytics> = zone_stmt
-            .query_map(params![since], |r| {
-                Ok(ZoneAnalytics {
-                    zone_id: ZoneId(r.get::<_, u16>(0)?),
-                    zone_name: r.get(1)?,
-                    total_duration_secs: r.get::<_, i64>(2)?.max(0) as u64,
-                    total_liters: r.get::<_, f64>(3)?,
-                    runs: r.get::<_, i64>(4)?.max(0) as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut recent_stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(
             "SELECT id, zone_id, zone_name, started_at, ended_at, duration_secs, flow_liters, source \
-             FROM run_log WHERE started_at >= ?1 ORDER BY id DESC LIMIT 200",
+             FROM run_log WHERE started_at >= ?1 ORDER BY id DESC",
         )?;
-        let recent_runs: Vec<RunLogEntry> = recent_stmt
-            .query_map(params![since], |r| {
-                let s_str: String = r.get(3)?;
-                let e_str: String = r.get(4)?;
-                Ok(RunLogEntry {
-                    id: r.get(0)?,
-                    zone_id: ZoneId(r.get::<_, u16>(1)?),
-                    zone_name: r.get(2)?,
-                    started_at: DateTime::parse_from_rfc3339(&s_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    ended_at: DateTime::parse_from_rfc3339(&e_str)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    duration_secs: r.get::<_, u32>(5)?,
-                    flow_liters: r.get(6)?,
-                    source: r.get(7)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = stmt.query_map(params![since], |r| {
+            let s_str: String = r.get(3)?;
+            let e_str: String = r.get(4)?;
+            Ok(RunLogEntry {
+                id: r.get(0)?,
+                zone_id: ZoneId(r.get::<_, u16>(1)?),
+                zone_name: r.get(2)?,
+                started_at: DateTime::parse_from_rfc3339(&s_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                ended_at: DateTime::parse_from_rfc3339(&e_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                duration_secs: r.get::<_, u32>(5)?,
+                flow_liters: r.get(6)?,
+                source: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 
-        let total_duration_secs = daily.iter().map(|d| d.total_duration_secs).sum();
-        let total_liters = daily.iter().map(|d| d.total_liters).sum();
-        let total_runs = daily.iter().map(|d| d.runs).sum();
+    /// Computes daily, per-zone, and run-history analytics grouped by the controller's
+    /// configured local timezone (DST-aware per run).
+    pub fn analytics_summary(
+        &self,
+        days: u32,
+        settings: &SystemSettings,
+    ) -> Result<AnalyticsSummary, StorageError> {
+        let all_runs = self.list_run_logs_since(days)?;
+
+        let mut daily_map: BTreeMap<String, DailyAnalytics> = BTreeMap::new();
+        let mut zone_map: HashMap<ZoneId, ZoneAnalytics> = HashMap::new();
+        let mut total_duration_secs: u64 = 0;
+        let mut total_liters: f64 = 0.0;
+        let total_runs: u64 = all_runs.len() as u64;
+
+        for r in &all_runs {
+            let offset_mins = settings.effective_tz_offset_mins_at(r.started_at);
+            let local_date = (r.started_at + chrono::Duration::minutes(offset_mins as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            let dur = r.duration_secs as u64;
+            total_duration_secs += dur;
+            total_liters += r.flow_liters;
+
+            let d_entry = daily_map
+                .entry(local_date.clone())
+                .or_insert(DailyAnalytics {
+                    date: local_date,
+                    total_duration_secs: 0,
+                    total_liters: 0.0,
+                    runs: 0,
+                });
+            d_entry.total_duration_secs += dur;
+            d_entry.total_liters += r.flow_liters;
+            d_entry.runs += 1;
+
+            let z_entry = zone_map.entry(r.zone_id).or_insert(ZoneAnalytics {
+                zone_id: r.zone_id,
+                zone_name: r.zone_name.clone(),
+                total_duration_secs: 0,
+                total_liters: 0.0,
+                runs: 0,
+            });
+            if z_entry.zone_name.is_empty() && !r.zone_name.is_empty() {
+                z_entry.zone_name = r.zone_name.clone();
+            }
+            z_entry.total_duration_secs += dur;
+            z_entry.total_liters += r.flow_liters;
+            z_entry.runs += 1;
+        }
+
+        let daily: Vec<DailyAnalytics> = daily_map.into_values().collect();
+        let mut by_zone: Vec<ZoneAnalytics> = zone_map.into_values().collect();
+        by_zone.sort_by_key(|a| std::cmp::Reverse(a.total_duration_secs));
+
+        let recent_runs: Vec<RunLogEntry> = all_runs.into_iter().take(500).collect();
 
         Ok(AnalyticsSummary {
             days,
@@ -504,6 +602,47 @@ impl Store {
             by_zone,
             recent_runs,
         })
+    }
+
+    // ---- Controller Activity / Event Log ----
+
+    pub fn append_event(
+        &self,
+        level: &str,
+        category: &str,
+        message: &str,
+    ) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO event_log (timestamp, level, category, message) VALUES (?1, ?2, ?3, ?4)",
+            params![Utc::now().to_rfc3339(), level, category, message],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        // Keep the latest 500 events so SQLite stays compact on Raspberry Pi SD cards.
+        let _ = self.conn.execute(
+            "DELETE FROM event_log WHERE id NOT IN (SELECT id FROM event_log ORDER BY id DESC LIMIT 500)",
+            [],
+        );
+        Ok(id)
+    }
+
+    pub fn list_events(&self, limit: usize) -> Result<Vec<EventLogEntry>, StorageError> {
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, level, category, message FROM event_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            let ts: String = r.get(1)?;
+            Ok(EventLogEntry {
+                id: r.get(0)?,
+                timestamp: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                level: r.get(2)?,
+                category: r.get(3)?,
+                message: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     // ---- Auth: Users, Sessions, API Tokens ----
@@ -642,6 +781,11 @@ mod tests {
                 start: StartTrigger::SunriseOffset {
                     offset_minutes: -15,
                 },
+                extra_starts: vec![StartTrigger::FixedTime {
+                    hour: 18,
+                    minute: 0,
+                }],
+                repeat: None,
                 cycle_soak: None,
                 use_weather: true,
                 steps: vec![ProgramStep {
@@ -651,6 +795,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_programs().unwrap().len(), 1);
+        assert_eq!(store.list_programs().unwrap()[0].extra_starts.len(), 1);
         assert!(store.delete_program(prog.id).unwrap());
 
         let now = Utc::now();
@@ -667,10 +812,64 @@ mod tests {
             })
             .unwrap();
 
-        let summary = store.analytics_summary(7).unwrap();
+        let summary = store
+            .analytics_summary(7, &SystemSettings::default())
+            .unwrap();
         assert_eq!(summary.total_runs, 1);
         assert_eq!(summary.total_duration_secs, 300);
         assert!((summary.total_liters - 42.5).abs() < 0.01);
+
+        store
+            .append_event("info", "schedule", "Test run started")
+            .unwrap();
+        let events = store.list_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, "Test run started");
+    }
+
+    #[test]
+    fn analytics_daily_groups_by_controller_local_timezone() {
+        use chrono::{Datelike, TimeZone};
+
+        let store = Store::open_in_memory().unwrap();
+        // Use a timestamp that is 20:00 UTC yesterday (= 07:00 AEDT today in Australia/Sydney!)
+        let today_utc = Utc::now().date_naive();
+        let yesterday_utc = today_utc.pred_opt().unwrap();
+        let started_utc = Utc
+            .with_ymd_and_hms(
+                yesterday_utc.year(),
+                yesterday_utc.month(),
+                yesterday_utc.day(),
+                20,
+                0,
+                0,
+            )
+            .unwrap();
+        store
+            .insert_run_log(&RunLogEntry {
+                id: 0,
+                zone_id: ZoneId(1),
+                zone_name: "Front Lawn".into(),
+                started_at: started_utc,
+                ended_at: started_utc + chrono::Duration::seconds(600),
+                duration_secs: 600,
+                flow_liters: 50.0,
+                source: "program:Morning".into(),
+            })
+            .unwrap();
+
+        let sydney = SystemSettings {
+            timezone: Some("Australia/Sydney".into()),
+            use_system_timezone: false,
+            ..SystemSettings::default()
+        };
+        let summary = store.analytics_summary(7, &sydney).unwrap();
+        assert_eq!(summary.daily.len(), 1);
+        // 20:00 UTC yesterday + 10h/11h = next calendar day (today_utc) in Sydney!
+        assert_eq!(
+            summary.daily[0].date,
+            today_utc.format("%Y-%m-%d").to_string()
+        );
     }
 
     #[test]

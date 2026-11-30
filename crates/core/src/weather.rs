@@ -170,12 +170,22 @@ struct OpenMeteoDaily {
 }
 
 /// Fetches a free 7-day weather & FAO-56 ETo forecast from Open-Meteo (no API key required).
-pub async fn fetch_open_meteo(policy: &WeatherPolicy) -> Result<WeatherSnapshot, WeatherError> {
+/// Uses the configured IANA timezone (or Open-Meteo `auto` based on lat/lon) so daily buckets
+/// align with the controller's local calendar days instead of UTC.
+pub async fn fetch_open_meteo(
+    policy: &WeatherPolicy,
+    timezone: Option<&str>,
+) -> Result<WeatherSnapshot, WeatherError> {
+    let tz_param = timezone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('/', "%2F"))
+        .unwrap_or_else(|| "auto".to_string());
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
          &current=temperature_2m,wind_speed_10m,precipitation\
          &daily=et0_fao_evapotranspiration,precipitation_sum,temperature_2m_max,temperature_2m_min,wind_speed_10m_max\
-         &forecast_days=7&timezone=UTC",
+         &forecast_days=7&timezone={tz_param}",
         policy.latitude, policy.longitude
     );
 

@@ -6,18 +6,21 @@ export interface AuthStatus {
 }
 
 export type ZoneRole = 'standard' | 'master_valve' | 'pump_start';
+export type ZoneCategory = 'lawn' | 'drip' | 'garden' | 'veggies' | 'trees' | 'other';
 
 export interface ZoneConfig {
   id: number;
   name: string;
   enabled: boolean;
   role: ZoneRole;
+  category: ZoneCategory;
   group_id: number;
   max_runtime_secs: number;
   master_on_offset_secs: number;
   master_off_offset_secs: number;
   ignore_weather: boolean;
   ignore_rain_sensor: boolean;
+  expected_flow_lpm: number | null;
 }
 
 export type ScheduleCadence =
@@ -41,12 +44,19 @@ export interface ProgramStep {
   duration_secs: number;
 }
 
+export interface ProgramRepeat {
+  count: number;
+  interval_minutes: number;
+}
+
 export interface Program {
   id: number;
   name: string;
   enabled: boolean;
   cadence: ScheduleCadence;
   start: StartTrigger;
+  extra_starts: StartTrigger[];
+  repeat: ProgramRepeat | null;
   cycle_soak: CycleSoak | null;
   use_weather: boolean;
   steps: ProgramStep[];
@@ -77,9 +87,11 @@ export interface ControllerSnapshot {
   dry_run: boolean;
   paused: boolean;
   rain_delay_until: string | null;
+  blackout_active: boolean;
   active_zones: number[];
   queue: QueueItemSnapshot[];
   weather_scale_pct: number;
+  manual_water_scale_pct: number;
   weather_decision: WeatherDecision;
   rain_sensor_enabled: boolean;
   rain_sensor_active: boolean;
@@ -158,6 +170,15 @@ export interface SensorSettings {
   flow_pulses_per_liter: number;
   leak_threshold_lpm: number;
   burst_threshold_lpm: number;
+  flow_anomaly_tolerance_pct: number;
+}
+
+export interface BlackoutWindow {
+  enabled: boolean;
+  start_hour: number;
+  start_minute: number;
+  end_hour: number;
+  end_minute: number;
 }
 
 export type TlsMode = 'self_signed' | 'custom';
@@ -175,10 +196,22 @@ export interface SystemSettings {
   use_system_timezone: boolean;
   timezone_offset_mins: number;
   default_quick_run_mins: number;
+  manual_water_scale_pct: number;
+  blackout: BlackoutWindow;
+  water_cost_per_kl: number;
+  currency_symbol: string;
   weather: WeatherPolicy;
   mqtt: MqttSettings;
   sensors: SensorSettings;
   tls: TlsSettings;
+}
+
+export interface EventLogEntry {
+  id: number;
+  timestamp: string;
+  level: string;
+  category: string;
+  message: string;
 }
 
 export interface AnalyticsSummary {

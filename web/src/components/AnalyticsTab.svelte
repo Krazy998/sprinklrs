@@ -1,16 +1,45 @@
 <script lang="ts">
-  import { formatDuration } from '../lib/api';
-  import type { AnalyticsSummary } from '../lib/types';
+  import { apiFetch, formatDuration } from '../lib/api';
+  import type { AnalyticsSummary, SystemSettings } from '../lib/types';
 
   interface Props {
     analytics: AnalyticsSummary | null;
     days: number;
+    settings: SystemSettings | null;
     onChangeDays: (d: number) => void;
+    onRefresh: () => void;
   }
 
-  let { analytics, days, onChangeDays }: Props = $props();
+  let { analytics, days, settings, onChangeDays, onRefresh }: Props = $props();
 
   let selectedZoneId = $state<string>('all');
+  let editingTariff = $state(false);
+  let draftCostPerKl = $state(0);
+  let draftCurrency = $state('$');
+  let tariffNotice = $state<string | null>(null);
+
+  $effect(() => {
+    draftCostPerKl = settings?.water_cost_per_kl ?? 0;
+    draftCurrency = settings?.currency_symbol ?? '$';
+  });
+
+  async function saveTariff() {
+    tariffNotice = null;
+    await apiFetch('/api/settings/tariff', {
+      method: 'PUT',
+      body: JSON.stringify({
+        water_cost_per_kl: Math.max(0, Number(draftCostPerKl) || 0),
+        currency_symbol: draftCurrency.trim() || '$',
+      }),
+    });
+    editingTariff = false;
+    tariffNotice = 'Saved tariff';
+    onRefresh();
+  }
+
+  let estimatedCost = $derived(
+    ((analytics?.total_liters ?? 0) / 1000) * (settings?.water_cost_per_kl ?? 0)
+  );
 
   let maxDailyMins = $derived(
     Math.max(1, ...(analytics?.daily.map((d) => d.total_duration_secs / 60) ?? [1]))
@@ -79,7 +108,7 @@
   {#if !analytics}
     <p class="text-sm text-slate-400">Loading analytics...</p>
   {:else}
-    <section class="grid gap-3 sm:grid-cols-3">
+    <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
       <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <p class="text-xs uppercase text-slate-400">Total Runtime ({analytics.days}d)</p>
         <p class="mt-1 text-2xl font-bold text-emerald-400">
@@ -89,6 +118,57 @@
       <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <p class="text-xs uppercase text-slate-400">Total Water Metered</p>
         <p class="mt-1 text-2xl font-bold text-sky-400">{analytics.total_liters.toFixed(1)} L</p>
+        <p class="mt-1 text-[11px] text-slate-500">
+          {(analytics.total_liters / 1000).toFixed(3)} kL
+        </p>
+      </div>
+      <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-xs uppercase text-slate-400">Est. Water Cost</p>
+          <button
+            onclick={() => (editingTariff = !editingTariff)}
+            class="text-[11px] text-sky-400 hover:underline"
+          >
+            {editingTariff ? 'Cancel' : 'Set Rate'}
+          </button>
+        </div>
+        {#if editingTariff}
+          <div class="mt-2 flex items-center gap-1.5 text-xs">
+            <input
+              type="text"
+              maxlength={4}
+              bind:value={draftCurrency}
+              aria-label="Currency symbol"
+              class="w-10 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-center"
+            />
+            <input
+              type="number"
+              min={0}
+              step="0.05"
+              bind:value={draftCostPerKl}
+              aria-label="Water cost per kiloliter"
+              class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            />
+            <span class="text-slate-400">/kL</span>
+            <button
+              onclick={saveTariff}
+              class="rounded bg-emerald-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+            >
+              Save
+            </button>
+          </div>
+        {:else}
+          <p class="mt-1 text-2xl font-bold text-amber-300">
+            {(settings?.water_cost_per_kl ?? 0) > 0
+              ? `${settings?.currency_symbol ?? '$'}${estimatedCost.toFixed(2)}`
+              : '—'}
+          </p>
+          <p class="mt-1 text-[11px] text-slate-500">
+            {(settings?.water_cost_per_kl ?? 0) > 0
+              ? `${settings?.currency_symbol ?? '$'}${settings?.water_cost_per_kl.toFixed(2)} / kL`
+              : tariffNotice ?? 'Click Set Rate to configure $/kL'}
+          </p>
+        {/if}
       </div>
       <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
         <p class="text-xs uppercase text-slate-400">Completed Zone Runs</p>
@@ -163,18 +243,27 @@
             Showing {filteredRuns.length} recorded run{filteredRuns.length === 1 ? '' : 's'} in the last {analytics.days} days
           </p>
         </div>
-        <label class="flex items-center gap-2 text-xs">
-          <span class="text-slate-400">Zone:</span>
-          <select
-            bind:value={selectedZoneId}
-            class="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+        <div class="flex flex-wrap items-center gap-3 text-xs">
+          <label class="flex items-center gap-2">
+            <span class="text-slate-400">Zone:</span>
+            <select
+              bind:value={selectedZoneId}
+              class="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+            >
+              <option value="all">All Zones</option>
+              {#each zoneFilterOptions as z}
+                <option value={String(z.id)}>Z{z.id} · {z.name}</option>
+              {/each}
+            </select>
+          </label>
+          <a
+            href={`/api/analytics/export.csv?days=${analytics.days}`}
+            download={`sprinklrs-history-${analytics.days}d.csv`}
+            class="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-slate-700"
           >
-            <option value="all">All Zones</option>
-            {#each zoneFilterOptions as z}
-              <option value={String(z.id)}>Z{z.id} · {z.name}</option>
-            {/each}
-          </select>
-        </label>
+            Export CSV
+          </a>
+        </div>
       </div>
 
       {#if filteredRuns.length === 0}

@@ -165,6 +165,24 @@ async fn run_engine_loop(state: Arc<AppState>) {
             }
         }
 
+        if !outcome.events.is_empty() {
+            for (level, category, message) in &outcome.events {
+                state.record_event(level, category, message);
+            }
+        }
+        if !outcome.safety_trips.is_empty() {
+            for trip in &outcome.safety_trips {
+                // Zone flow anomalies are already added to `outcome.events` inside scheduler.
+                if !matches!(
+                    trip,
+                    sprinklrs_core::safety::SafetyTrip::ZoneFlowLow { .. }
+                        | sprinklrs_core::safety::SafetyTrip::ZoneFlowHigh { .. }
+                ) {
+                    state.record_event("error", "safety", trip.to_string());
+                }
+            }
+        }
+
         // Notify systemd watchdog and periodically refresh OSPi shift registers every 10 seconds
         // (recovers cleanly from any 24VAC inductive EMI disturbance).
         if tick_count % 10 == 0 {
@@ -191,15 +209,18 @@ async fn run_weather_loop(state: Arc<AppState>) {
     let mut interval = tokio::time::interval(Duration::from_secs(3600));
     loop {
         interval.tick().await;
-        let policy = state
+        let (policy, tz) = state
             .engine
             .lock()
-            .map(|e| e.settings().weather.clone())
-            .unwrap_or_default();
+            .map(|e| {
+                let s = e.settings();
+                (s.weather.clone(), s.timezone.clone())
+            })
+            .unwrap_or_else(|_| (Default::default(), None));
         if !policy.enabled {
             continue;
         }
-        match fetch_open_meteo(&policy).await {
+        match fetch_open_meteo(&policy, tz.as_deref()).await {
             Ok(snap) => {
                 *state.weather_cache.write().await = Some(snap.clone());
                 if let Ok(store) = state.store.lock() {
@@ -209,6 +230,11 @@ async fn run_weather_loop(state: Arc<AppState>) {
             }
             Err(err) => {
                 warn!(%err, "background Open-Meteo weather refresh failed (keeping cached forecast)");
+                state.record_event(
+                    "warn",
+                    "weather",
+                    format!("Open-Meteo refresh failed: {err}"),
+                );
             }
         }
     }
@@ -316,6 +342,18 @@ async fn main() -> anyhow::Result<()> {
         mqtt_base_topic = mqtt::DEFAULT_BASE_TOPIC,
         updater_repo = sprinklrs_updater::GITHUB_REPO,
         "starting sprinklrs server"
+    );
+    state.record_event(
+        "info",
+        "system",
+        format!(
+            "sprinklrs v{} started ({}, {} board{}, {})",
+            env!("CARGO_PKG_VERSION"),
+            if tls_active { "HTTPS" } else { "HTTP" },
+            num_boards,
+            if num_boards == 1 { "" } else { "s" },
+            if cli.dry_run { "dry-run" } else { "OSPi GPIO" }
+        ),
     );
 
     // Spawn background controller tasks

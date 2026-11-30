@@ -5,9 +5,9 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use tracing::warn;
 
 use crate::model::{
-    ControllerSnapshot, CycleSoak, DayPreview, Program, QueueItemSnapshot, QueueItemState,
-    RunLogEntry, ScheduleCadence, ScheduledRunPreview, StartTrigger, SystemSettings, ZoneConfig,
-    ZoneId, ZoneRole,
+    BlackoutWindow, ControllerSnapshot, CycleSoak, DayPreview, Program, ProgramStep,
+    QueueItemSnapshot, QueueItemState, RunLogEntry, ScheduleCadence, ScheduledRunPreview,
+    StartTrigger, SystemSettings, ZoneConfig, ZoneId, ZoneRole,
 };
 use crate::safety::{RuntimeFuseGuard, SafetyTrip};
 use crate::solar::sunrise_sunset_local_minutes;
@@ -33,6 +33,8 @@ struct ActiveQueueItem {
     started_at: Option<DateTime<Utc>>,
     accumulated_run_secs: u32,
     accumulated_liters: f64,
+    flow_anomaly_streak_secs: u32,
+    flow_anomaly_reported: bool,
 }
 
 /// Output produced by a single 1-second tick of `IrrigationEngine`.
@@ -44,6 +46,8 @@ pub struct TickOutcome {
     pub completed_runs: Vec<RunLogEntry>,
     /// Safety trips triggered on this tick (if any).
     pub safety_trips: Vec<SafetyTrip>,
+    /// Notable controller events `(level, category, message)` to record in `event_log`.
+    pub events: Vec<(String, String, String)>,
 }
 
 /// Sensor inputs fed into each tick.
@@ -171,8 +175,52 @@ impl IrrigationEngine {
             started_at: None,
             accumulated_run_secs: 0,
             accumulated_liters: 0.0,
+            flow_anomaly_streak_secs: 0,
+            flow_anomaly_reported: false,
         });
         Some(id)
+    }
+
+    /// Queues a custom one-shot multi-zone sequence without creating a saved program.
+    pub fn enqueue_run_once(&mut self, steps: &[ProgramStep]) -> usize {
+        let mut added = 0;
+        for step in steps {
+            let Some(z) = self.zones.get(&step.zone_id).cloned() else {
+                continue;
+            };
+            if !z.enabled || z.role != ZoneRole::Standard || step.duration_secs == 0 {
+                continue;
+            }
+            let capped = step.duration_secs.min(z.max_runtime_secs.max(1));
+            let lead = if z.master_on_offset_secs < 0 {
+                z.master_on_offset_secs.unsigned_abs() as u32
+            } else {
+                0
+            };
+            let id = self.next_item_id;
+            self.next_item_id += 1;
+            self.queue.push(ActiveQueueItem {
+                id,
+                zone_id: z.id,
+                group_id: z.group_id,
+                state: QueueItemState::Pending,
+                total_secs: capped,
+                remaining_secs: capped,
+                elapsed_in_cycle_secs: 0,
+                soak_remaining_secs: 0,
+                master_lead_remaining_secs: lead,
+                cycle_soak: None,
+                manual: true,
+                source: "manual:run-once".to_string(),
+                started_at: None,
+                accumulated_run_secs: 0,
+                accumulated_liters: 0.0,
+                flow_anomaly_streak_secs: 0,
+                flow_anomaly_reported: false,
+            });
+            added += 1;
+        }
+        added
     }
 
     /// Manually queues all steps of a program immediately.
@@ -186,6 +234,8 @@ impl IrrigationEngine {
     }
 
     fn enqueue_program(&mut self, program: &Program, scale_pct: u16, manual: bool) -> usize {
+        let manual_scale = self.settings.manual_water_scale_pct.clamp(10, 200);
+        let weather_enabled = self.settings.weather.enabled;
         let mut added = 0;
         for step in &program.steps {
             let Some(z) = self.zones.get(&step.zone_id).cloned() else {
@@ -194,10 +244,14 @@ impl IrrigationEngine {
             if !z.enabled || z.role != ZoneRole::Standard || step.duration_secs == 0 {
                 continue;
             }
-            let effective_scale = if !program.use_weather || z.ignore_weather || manual {
+            let effective_scale = if manual {
                 100
             } else {
-                scale_pct
+                combined_water_scale(
+                    scale_pct,
+                    manual_scale,
+                    weather_enabled && program.use_weather && !z.ignore_weather,
+                )
             };
             let scaled_secs = ((step.duration_secs as u64 * effective_scale as u64) / 100) as u32;
             if scaled_secs == 0 {
@@ -231,6 +285,8 @@ impl IrrigationEngine {
                 started_at: None,
                 accumulated_run_secs: 0,
                 accumulated_liters: 0.0,
+                flow_anomaly_streak_secs: 0,
+                flow_anomaly_reported: false,
             });
             added += 1;
         }
@@ -311,7 +367,7 @@ impl IrrigationEngine {
         self.last_sensors = sensors;
 
         // 1. Check scheduled program triggers
-        self.check_program_triggers(now_utc, weather, sensors);
+        self.check_program_triggers(now_utc, weather, sensors, &mut outcome.events);
 
         // 2. If rain/soil sensor activates or rain delay is active, cancel non-manual items
         //    whose zone does not ignore the rain sensor.
@@ -456,6 +512,77 @@ impl IrrigationEngine {
             }
         }
 
+        // 7b. Per-zone expected flow anomaly detection (only when a single standard zone is flowing)
+        if self.settings.sensors.flow_enabled {
+            let single_running_idx: Option<usize> = {
+                let mut iter = self
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| {
+                        i.state == QueueItemState::Running && i.master_lead_remaining_secs == 0
+                    })
+                    .map(|(idx, _)| idx);
+                match (iter.next(), iter.next()) {
+                    (Some(idx), None) => Some(idx),
+                    _ => None,
+                }
+            };
+
+            if let Some(idx) = single_running_idx {
+                let tol = (self
+                    .settings
+                    .sensors
+                    .flow_anomaly_tolerance_pct
+                    .clamp(5, 90) as f64)
+                    / 100.0;
+                let item = &mut self.queue[idx];
+                if item.accumulated_run_secs >= 15 && !item.flow_anomaly_reported {
+                    if let Some(expected) = self
+                        .zones
+                        .get(&item.zone_id)
+                        .and_then(|z| z.expected_flow_lpm)
+                        .filter(|&v| v > 0.1)
+                    {
+                        let min_ok = expected * (1.0 - tol);
+                        let max_ok = expected * (1.0 + tol);
+                        if sensors.flow_rate_lpm < min_ok || sensors.flow_rate_lpm > max_ok {
+                            item.flow_anomaly_streak_secs =
+                                item.flow_anomaly_streak_secs.saturating_add(dt_secs);
+                            if item.flow_anomaly_streak_secs >= 10 {
+                                item.flow_anomaly_reported = true;
+                                let expected_tenths = (expected * 10.0).round() as u32;
+                                let actual_tenths = (sensors.flow_rate_lpm * 10.0).round() as u32;
+                                let trip = if sensors.flow_rate_lpm < min_ok {
+                                    SafetyTrip::ZoneFlowLow {
+                                        zone: item.zone_id,
+                                        expected_tenths,
+                                        actual_tenths,
+                                    }
+                                } else {
+                                    SafetyTrip::ZoneFlowHigh {
+                                        zone: item.zone_id,
+                                        expected_tenths,
+                                        actual_tenths,
+                                    }
+                                };
+                                warn!(%trip, "per-zone expected flow anomaly detected");
+                                self.last_safety_trip = Some(trip.to_string());
+                                outcome.events.push((
+                                    "warn".to_string(),
+                                    "safety".to_string(),
+                                    trip.to_string(),
+                                ));
+                                outcome.safety_trips.push(trip);
+                            }
+                        } else {
+                            item.flow_anomaly_streak_secs = 0;
+                        }
+                    }
+                }
+            }
+        }
+
         if max_post_lag > 0 {
             self.master_post_lag_secs = self.master_post_lag_secs.max(max_post_lag);
         }
@@ -527,6 +654,7 @@ impl IrrigationEngine {
         now_utc: DateTime<Utc>,
         weather: WeatherDecision,
         sensors: SensorInputs,
+        events: &mut Vec<(String, String, String)>,
     ) {
         if self.paused || matches!(self.rain_delay_until, Some(u) if now_utc < u) {
             return;
@@ -535,10 +663,12 @@ impl IrrigationEngine {
             return;
         }
 
-        let tz_offset = self.settings.effective_tz_offset_mins();
+        let tz_offset = self.settings.effective_tz_offset_mins_at(now_utc);
         let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
         let local_date = local_dt.date_naive();
         let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+        let in_blackout = self.settings.blackout.contains_minute(minute_of_day);
+        let blackout_label = self.settings.blackout.label();
 
         // Prune stale marks from earlier dates
         self.triggered_marks.retain(|&(_, d, _)| d == local_date);
@@ -551,28 +681,61 @@ impl IrrigationEngine {
             if !cadence_matches_date(&program.cadence, local_date) {
                 continue;
             }
-            let Some(trigger_min) = resolve_start_minute(
-                &program.start,
+            let trigger_mins = resolve_program_start_minutes(
+                program,
                 local_date,
                 self.settings.weather.latitude,
                 self.settings.weather.longitude,
                 tz_offset,
-            ) else {
-                continue;
-            };
-            if trigger_min != minute_of_day {
-                continue;
-            }
-            let mark = (program.id, local_date, trigger_min);
-            if self.triggered_marks.contains(&mark) {
-                continue;
-            }
-            self.triggered_marks.insert(mark);
+            );
+            for trigger_min in trigger_mins {
+                if trigger_min != minute_of_day {
+                    continue;
+                }
+                let mark = (program.id, local_date, trigger_min);
+                if self.triggered_marks.contains(&mark) {
+                    continue;
+                }
+                self.triggered_marks.insert(mark);
 
-            if program.use_weather && weather.skip_reason().is_some() {
-                continue;
+                if in_blackout {
+                    events.push((
+                        "info".to_string(),
+                        "schedule".to_string(),
+                        format!(
+                            "Skipped program '{}' during blackout window ({blackout_label})",
+                            program.name
+                        ),
+                    ));
+                    continue;
+                }
+
+                if program.use_weather
+                    && self.settings.weather.enabled
+                    && weather.skip_reason().is_some()
+                {
+                    if let Some(reason) = weather.skip_reason() {
+                        events.push((
+                            "info".to_string(),
+                            "weather".to_string(),
+                            format!("Skipped program '{}': {reason}", program.name),
+                        ));
+                    }
+                    continue;
+                }
+                let added = self.enqueue_program(program, weather.scale_pct(), false);
+                if added > 0 {
+                    events.push((
+                        "info".to_string(),
+                        "schedule".to_string(),
+                        format!(
+                            "Started scheduled program '{}' ({added} zone{})",
+                            program.name,
+                            if added == 1 { "" } else { "s" }
+                        ),
+                    ));
+                }
             }
-            self.enqueue_program(program, weather.scale_pct(), false);
         }
     }
 
@@ -606,6 +769,10 @@ impl IrrigationEngine {
         let rain_enabled = self.settings.sensors.rain_enabled;
         let soil_enabled = self.settings.sensors.soil_enabled;
         let flow_enabled = self.settings.sensors.flow_enabled;
+        let tz_offset = self.settings.effective_tz_offset_mins_at(now_utc);
+        let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
+        let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+        let blackout_active = self.settings.blackout.contains_minute(minute_of_day);
 
         ControllerSnapshot {
             timestamp: now_utc,
@@ -613,9 +780,11 @@ impl IrrigationEngine {
             dry_run,
             paused: self.paused,
             rain_delay_until: self.rain_delay_until,
+            blackout_active,
             active_zones,
             queue,
             weather_scale_pct: self.last_weather_decision.scale_pct(),
+            manual_water_scale_pct: self.settings.manual_water_scale_pct.clamp(10, 200),
             weather_decision: self.last_weather_decision,
             rain_sensor_enabled: rain_enabled,
             rain_sensor_active: rain_enabled && self.last_sensors.rain_detected,
@@ -709,18 +878,70 @@ pub fn resolve_start_minute(
     }
 }
 
+/// Combines weather ETo scaling with the global manual watering scale multiplier (`10..=200`).
+pub fn combined_water_scale(
+    weather_scale_pct: u16,
+    manual_scale_pct: u16,
+    apply_weather: bool,
+) -> u16 {
+    let base = if apply_weather {
+        weather_scale_pct as u32
+    } else {
+        100
+    };
+    let manual = manual_scale_pct.clamp(10, 200) as u32;
+    ((base * manual) / 100).min(200) as u16
+}
+
+/// Resolves all start minutes-of-day (`0..1440`) for a program on `date`, including
+/// `extra_starts` and intra-day `repeat` intervals, sorted and deduplicated.
+pub fn resolve_program_start_minutes(
+    program: &Program,
+    date: NaiveDate,
+    lat: f64,
+    lon: f64,
+    tz_offset_mins: i32,
+) -> Vec<u16> {
+    let mut mins = Vec::new();
+    if let Some(first) = resolve_start_minute(&program.start, date, lat, lon, tz_offset_mins) {
+        mins.push(first);
+        if let Some(rep) = program.repeat {
+            if rep.count > 0 && rep.interval_minutes > 0 {
+                for k in 1..=(rep.count as u32) {
+                    let next = first as u32 + k * (rep.interval_minutes as u32);
+                    if next < 1440 {
+                        mins.push(next as u16);
+                    }
+                }
+            }
+        }
+    }
+    for extra in &program.extra_starts {
+        if let Some(m) = resolve_start_minute(extra, date, lat, lon, tz_offset_mins) {
+            mins.push(m);
+        }
+    }
+    mins.sort_unstable();
+    mins.dedup();
+    mins
+}
+
 /// Generates a visual 7-day weather-adjusted schedule preview.
+#[allow(clippy::too_many_arguments)]
 pub fn preview_7_days(
     start_date: NaiveDate,
     zones: &[ZoneConfig],
     programs: &[Program],
     tz_offset_mins: i32,
     policy: &WeatherPolicy,
+    blackout: &BlackoutWindow,
+    manual_water_scale_pct: u16,
     forecasts: &[WeatherDayForecast],
 ) -> Vec<DayPreview> {
     let forecast_map: HashMap<NaiveDate, &WeatherDayForecast> =
         forecasts.iter().map(|f| (f.date, f)).collect();
     let zone_map: HashMap<ZoneId, &ZoneConfig> = zones.iter().map(|z| (z.id, z)).collect();
+    let blackout_label = blackout.label();
 
     let mut days = Vec::with_capacity(7);
     for offset in 0..7 {
@@ -748,15 +969,16 @@ pub fn preview_7_days(
             if !prog.enabled || !cadence_matches_date(&prog.cadence, date) {
                 continue;
             }
-            let Some(start_min) = resolve_start_minute(
-                &prog.start,
+            let start_mins = resolve_program_start_minutes(
+                prog,
                 date,
                 policy.latitude,
                 policy.longitude,
                 tz_offset_mins,
-            ) else {
+            );
+            if start_mins.is_empty() {
                 continue;
-            };
+            }
 
             let mut total_secs: u32 = 0;
             let mut scaled_secs: u32 = 0;
@@ -769,11 +991,11 @@ pub fn preview_7_days(
                     continue;
                 }
                 total_secs += step.duration_secs;
-                let pct = if !prog.use_weather || z.ignore_weather {
-                    100
-                } else {
-                    weather_decision.scale_pct()
-                };
+                let pct = combined_water_scale(
+                    weather_decision.scale_pct(),
+                    manual_water_scale_pct,
+                    policy.enabled && prog.use_weather && !z.ignore_weather,
+                );
                 scaled_secs += ((step.duration_secs as u64 * pct as u64) / 100) as u32;
                 run_zones.push(step.zone_id);
             }
@@ -782,24 +1004,44 @@ pub fn preview_7_days(
                 continue;
             }
 
-            let skipped = prog.use_weather && weather_decision.skip_reason().is_some();
-            runs.push(ScheduledRunPreview {
-                program_id: prog.id,
-                program_name: prog.name.clone(),
-                start_time_local: format!("{:02}:{:02}", start_min / 60, start_min % 60),
-                start_minute_of_day: start_min,
-                total_duration_secs: total_secs,
-                scaled_duration_secs: if skipped { 0 } else { scaled_secs },
-                skipped,
-                skip_reason: if skipped {
+            let weather_skipped =
+                policy.enabled && prog.use_weather && weather_decision.skip_reason().is_some();
+
+            for start_min in start_mins {
+                let blackout_skipped = blackout.contains_minute(start_min);
+                let skipped = blackout_skipped || weather_skipped;
+                let skip_reason = if blackout_skipped {
+                    Some(format!("Blackout window ({blackout_label})"))
+                } else if weather_skipped {
                     weather_decision.skip_reason().map(str::to_string)
                 } else {
                     None
-                },
-                zones: run_zones,
-            });
+                };
+
+                runs.push(ScheduledRunPreview {
+                    program_id: prog.id,
+                    program_name: prog.name.clone(),
+                    start_time_local: format!("{:02}:{:02}", start_min / 60, start_min % 60),
+                    start_minute_of_day: start_min,
+                    total_duration_secs: total_secs,
+                    scaled_duration_secs: if skipped { 0 } else { scaled_secs },
+                    skipped,
+                    skip_reason,
+                    zones: run_zones.clone(),
+                });
+            }
         }
         runs.sort_by_key(|r| r.start_minute_of_day);
+
+        let effective_day_scale = if weather_decision.skip_reason().is_some() {
+            0
+        } else {
+            combined_water_scale(
+                weather_decision.scale_pct(),
+                manual_water_scale_pct,
+                policy.enabled,
+            )
+        };
 
         days.push(DayPreview {
             date,
@@ -810,7 +1052,7 @@ pub fn preview_7_days(
             temp_min_c: fc.map(|f| f.temp_min_c),
             wind_max_kph: fc.map(|f| f.wind_max_kph),
             weather_decision,
-            scale_pct: weather_decision.scale_pct(),
+            scale_pct: effective_day_scale,
             runs,
         });
     }
@@ -881,6 +1123,8 @@ mod tests {
             enabled: true,
             cadence: ScheduleCadence::OddDays,
             start: StartTrigger::FixedTime { hour: 6, minute: 0 },
+            extra_starts: vec![],
+            repeat: None,
             cycle_soak: Some(CycleSoak {
                 cycle_secs: 2,
                 soak_secs: 2,
@@ -1003,6 +1247,8 @@ mod tests {
                 days_mask: 0b111_1111,
             },
             start: StartTrigger::FixedTime { hour: 6, minute: 0 },
+            extra_starts: vec![],
+            repeat: None,
             cycle_soak: None,
             use_weather: true,
             steps: vec![ProgramStep {
@@ -1022,9 +1268,116 @@ mod tests {
             temp_min_c: 14.0,
             wind_max_kph: 10.0,
         }];
-        let preview = preview_7_days(d0, &[z1], &[prog], 0, &WeatherPolicy::default(), &forecasts);
+        let preview = preview_7_days(
+            d0,
+            &[z1],
+            &[prog],
+            0,
+            &WeatherPolicy::default(),
+            &BlackoutWindow::default(),
+            100,
+            &forecasts,
+        );
         assert_eq!(preview.len(), 7);
         assert!(preview[0].runs[0].skipped);
         assert_eq!(preview[1].runs[0].scaled_duration_secs, 600);
+    }
+
+    #[test]
+    fn multiple_starts_repeats_blackout_and_manual_scale() {
+        use crate::model::ProgramRepeat;
+
+        let z1 = ZoneConfig::default_for(1);
+        let prog = Program {
+            id: 1,
+            name: "New Seed".into(),
+            enabled: true,
+            cadence: ScheduleCadence::Weekly {
+                days_mask: 0b111_1111,
+            },
+            start: StartTrigger::FixedTime { hour: 7, minute: 0 },
+            extra_starts: vec![StartTrigger::FixedTime {
+                hour: 18,
+                minute: 30,
+            }],
+            repeat: Some(ProgramRepeat {
+                count: 2,
+                interval_minutes: 240, // 07:00, 11:00, 15:00 + extra 18:30
+            }),
+            cycle_soak: None,
+            use_weather: false,
+            steps: vec![ProgramStep {
+                zone_id: ZoneId(1),
+                duration_secs: 300,
+            }],
+        };
+
+        let d0 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mins = resolve_program_start_minutes(&prog, d0, -33.86, 151.2, 660);
+        assert_eq!(mins, vec![420, 660, 900, 1110]);
+
+        let blackout = BlackoutWindow {
+            enabled: true,
+            start_hour: 10,
+            start_minute: 0,
+            end_hour: 16,
+            end_minute: 0,
+        };
+        let preview = preview_7_days(
+            d0,
+            &[z1],
+            &[prog],
+            660,
+            &WeatherPolicy::default(),
+            &blackout,
+            120,
+            &[],
+        );
+        // 07:00 runs at 120% (360s), 11:00 and 15:00 are blocked by blackout, 18:30 runs at 120%
+        assert_eq!(preview[0].runs.len(), 4);
+        assert!(!preview[0].runs[0].skipped);
+        assert_eq!(preview[0].runs[0].scaled_duration_secs, 360);
+        assert!(preview[0].runs[1].skipped);
+        assert!(preview[0].runs[2].skipped);
+        assert!(!preview[0].runs[3].skipped);
+    }
+
+    #[test]
+    fn per_zone_expected_flow_detects_low_and_high_anomalies() {
+        let mut z1 = ZoneConfig::default_for(1);
+        z1.expected_flow_lpm = Some(15.0);
+        let mut settings = SystemSettings::default();
+        settings.sensors.flow_enabled = true;
+        settings.sensors.flow_anomaly_tolerance_pct = 30; // ok range: 10.5..19.5 L/min
+
+        let mut engine = IrrigationEngine::new(vec![z1], vec![], settings);
+        engine.enqueue_manual(ZoneId(1), 60);
+
+        let now = Utc::now();
+        let t0 = Instant::now();
+        let mut tripped = Vec::new();
+        for s in 0..30u64 {
+            let out = engine.tick(
+                now + chrono::Duration::seconds(s as i64),
+                t0 + Duration::from_secs(s),
+                WeatherDecision::default(),
+                SensorInputs {
+                    rain_detected: false,
+                    soil_wet: false,
+                    // Valve opens on tick 0; water flows starting tick 1 (severely low vs expected 15.0 L/min).
+                    flow_rate_lpm: if s == 0 { 0.0 } else { 3.0 },
+                },
+                1,
+            );
+            tripped.extend(out.safety_trips);
+        }
+        assert_eq!(tripped.len(), 1);
+        assert!(matches!(
+            tripped[0],
+            SafetyTrip::ZoneFlowLow {
+                zone: ZoneId(1),
+                ..
+            }
+        ));
     }
 }

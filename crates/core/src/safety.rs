@@ -16,6 +16,26 @@ pub enum SafetyTrip {
     FlowBurst { flow_lpm_tenths: u32 },
     #[error("idle flow leak detected ({flow_lpm_tenths} tenths L/min while valves closed)")]
     FlowLeak { flow_lpm_tenths: u32 },
+    #[error(
+        "low flow anomaly on zone {zone:?}: measured {:.1} L/min vs expected {:.1} L/min (possible closed tap, clog, or solenoid fault)",
+        *.actual_tenths as f64 / 10.0,
+        *.expected_tenths as f64 / 10.0
+    )]
+    ZoneFlowLow {
+        zone: ZoneId,
+        expected_tenths: u32,
+        actual_tenths: u32,
+    },
+    #[error(
+        "high flow anomaly on zone {zone:?}: measured {:.1} L/min vs expected {:.1} L/min (possible broken sprinkler head or line leak)",
+        *.actual_tenths as f64 / 10.0,
+        *.expected_tenths as f64 / 10.0
+    )]
+    ZoneFlowHigh {
+        zone: ZoneId,
+        expected_tenths: u32,
+        actual_tenths: u32,
+    },
 }
 
 /// Enforces hard per-zone maximum continuous runtime fuses independent of schedule logic.
