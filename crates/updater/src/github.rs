@@ -53,6 +53,8 @@ pub fn is_newer_version(current_ver: &str, candidate_tag: &str) -> bool {
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
+    name: Option<String>,
+    published_at: Option<String>,
     html_url: String,
     body: Option<String>,
     assets: Vec<GhAsset>,
@@ -106,8 +108,18 @@ pub async fn fetch_latest_release(config: &UpdaterConfig) -> Result<ReleaseInfo,
             })
     };
 
+    let title = release
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sprinklrs {}", release.tag_name));
+
     Ok(ReleaseInfo {
         tag_name: release.tag_name,
+        name: title,
+        published_at: release.published_at,
         html_url: release.html_url,
         notes: release.body.unwrap_or_default(),
         binary_asset_api_url: find(&bin_name)?,

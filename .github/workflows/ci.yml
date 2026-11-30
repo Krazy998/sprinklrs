@@ -39,11 +39,11 @@ jobs:
       - name: Syntax-check Home Assistant Lovelace card
         working-directory: .
         run: node --check homeassistant/sprinklrs-card.js
-      - name: Syntax-check installer & release signing scripts
+      - name: Syntax-check installer & release scripts
         working-directory: .
         run: |
           bash -n deploy/install.sh
-          python3 -m py_compile scripts/sign_release.py
+          python3 -m py_compile scripts/sign_release.py scripts/generate_release_notes.py
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist

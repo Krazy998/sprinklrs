@@ -164,8 +164,12 @@ impl AppState {
             return;
         };
 
-        match sprinklrs_updater::swap::atomic_swap_binary(&current_bin, &staged_path, active_count)
-        {
+        match sprinklrs_updater::swap::atomic_swap_binary(
+            &current_bin,
+            &staged_path,
+            active_count,
+            env!("CARGO_PKG_VERSION"),
+        ) {
             Ok(backup) => {
                 info!(
                     %version,

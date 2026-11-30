@@ -188,11 +188,17 @@
       ] as [id, label]}
         <button
           onclick={() => selectTab(id as Tab)}
-          class="rounded-lg px-3.5 py-2 text-xs font-semibold transition {activeTab === id
+          class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition {activeTab === id
             ? 'bg-emerald-500 text-slate-950'
             : 'border border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'}"
         >
           {label}
+          {#if id === 'system' && updater?.state.state === 'available'}
+            <span
+              class="inline-block h-2 w-2 rounded-full {activeTab === id ? 'bg-slate-950' : 'bg-emerald-400'}"
+              title="Software update available"
+            ></span>
+          {/if}
         </button>
       {/each}
     </nav>

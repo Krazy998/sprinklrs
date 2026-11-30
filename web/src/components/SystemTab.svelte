@@ -12,12 +12,111 @@
 
   let { systemInfo, events, updater, onRefresh }: Props = $props();
   let busy = $state(false);
+  let busyAction = $state<'check' | 'install' | 'rollback' | null>(null);
   let notice = $state<string | null>(null);
+  let showChangelog = $state(false);
   let eventCategory = $state<string>('all');
 
   let filteredEvents = $derived(
     eventCategory === 'all' ? events : events.filter((e) => e.category === eventCategory)
   );
+
+  interface NoteToken {
+    kind: 'text' | 'code' | 'bold';
+    text: string;
+  }
+
+  interface NoteBlock {
+    kind: 'heading' | 'bullet' | 'paragraph';
+    tokens: NoteToken[];
+  }
+
+  function formatVersion(v: string | null | undefined): string {
+    if (!v) return '';
+    return v.startsWith('v') ? v : `v${v}`;
+  }
+
+  function formatReleaseDate(iso: string | null | undefined): string | null {
+    if (!iso) return null;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return null;
+    return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
+  function tokenizeInline(raw: string): NoteToken[] {
+    // Strip markdown links [label](url) -> label before tokenizing inline code/bold safely.
+    const text = raw.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1');
+    const tokens: NoteToken[] = [];
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    let last = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > last) {
+        tokens.push({ kind: 'text', text: text.slice(last, match.index) });
+      }
+      const chunk = match[0];
+      if (chunk.startsWith('`') && chunk.endsWith('`')) {
+        tokens.push({ kind: 'code', text: chunk.slice(1, -1) });
+      } else if (chunk.startsWith('**') && chunk.endsWith('**')) {
+        tokens.push({ kind: 'bold', text: chunk.slice(2, -2) });
+      }
+      last = match.index + chunk.length;
+    }
+    if (last < text.length) {
+      tokens.push({ kind: 'text', text: text.slice(last) });
+    }
+    return tokens;
+  }
+
+  function parseReleaseNotes(md: string): NoteBlock[] {
+    const blocks: NoteBlock[] = [];
+    for (const rawLine of md.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line === '---' || line === '***') continue;
+      if (/^#{1,4}\s+/.test(line)) {
+        blocks.push({
+          kind: 'heading',
+          tokens: tokenizeInline(line.replace(/^#{1,4}\s+/, '')),
+        });
+      } else if (/^[-*+]\s+/.test(line)) {
+        blocks.push({
+          kind: 'bullet',
+          tokens: tokenizeInline(line.replace(/^[-*+]\s+/, '')),
+        });
+      } else {
+        blocks.push({
+          kind: 'paragraph',
+          tokens: tokenizeInline(line),
+        });
+      }
+    }
+    return blocks;
+  }
+
+  let parsedNotes = $derived(
+    updater?.latest_release?.notes ? parseReleaseNotes(updater.latest_release.notes) : []
+  );
+
+  function updaterBadge(state: UpdaterStatus['state']): { label: string; cls: string } {
+    switch (state.state) {
+      case 'available':
+        return { label: 'Update Available', cls: 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' };
+      case 'up_to_date':
+        return { label: 'Up to Date', cls: 'bg-emerald-500/15 text-emerald-300' };
+      case 'checking':
+        return { label: 'Checking...', cls: 'bg-sky-500/15 text-sky-300' };
+      case 'downloading':
+        return { label: 'Downloading & Verifying...', cls: 'bg-sky-500/20 text-sky-300' };
+      case 'deferred_valves_active':
+        return { label: 'Waiting for Valves', cls: 'bg-amber-500/20 text-amber-300' };
+      case 'ready_to_restart':
+        return { label: 'Restarting...', cls: 'bg-amber-500/20 text-amber-200' };
+      case 'failed':
+        return { label: 'Check Failed', cls: 'bg-rose-500/20 text-rose-300' };
+      default:
+        return { label: 'Not Checked', cls: 'bg-slate-800 text-slate-400' };
+    }
+  }
 
   function levelBadge(level: string): string {
     if (level === 'error') return 'bg-rose-500/20 text-rose-300';
@@ -25,17 +124,71 @@
     return 'bg-sky-500/15 text-sky-300';
   }
 
-  async function updaterAction(path: string, label: string) {
+  async function checkForUpdates() {
     busy = true;
+    busyAction = 'check';
     notice = null;
     try {
-      await apiFetch(path, { method: 'POST' });
-      notice = label;
+      const res = await apiFetch<UpdaterStatus>('/api/updater/check', { method: 'POST' });
+      if (res.state.state === 'available') {
+        notice = `Update ${formatVersion(res.state.latest)} is ready to install.`;
+        showChangelog = true;
+      } else if (res.state.state === 'up_to_date') {
+        notice = `You're running the latest version (${formatVersion(res.current_version)}).`;
+      } else if (res.state.state === 'failed') {
+        notice = null;
+      }
       onRefresh();
     } catch (e) {
-      notice = e instanceof Error ? e.message : 'Updater request failed';
+      notice = e instanceof Error ? e.message : 'Update check failed';
     } finally {
       busy = false;
+      busyAction = null;
+    }
+  }
+
+  async function installUpdate() {
+    const target = updater?.state.state === 'available' ? formatVersion(updater.state.latest) : 'latest version';
+    busy = true;
+    busyAction = 'install';
+    notice = null;
+    try {
+      const res = await apiFetch<UpdaterStatus>('/api/updater/install', { method: 'POST' });
+      if (res.state.state === 'deferred_valves_active') {
+        notice = `${target} is verified and staged. It will apply automatically once active valves stop.`;
+      } else if (res.state.state === 'ready_to_restart') {
+        notice = `${target} verified and installed. Restarting controller...`;
+      } else if (res.state.state === 'failed') {
+        notice = null;
+      }
+      onRefresh();
+    } catch (e) {
+      notice = e instanceof Error ? e.message : 'Update install failed';
+    } finally {
+      busy = false;
+      busyAction = null;
+    }
+  }
+
+  async function rollbackUpdate() {
+    const targetLabel = updater?.rollback_version
+      ? formatVersion(updater.rollback_version)
+      : 'the previous version';
+    if (!confirm(`Roll back firmware to ${targetLabel} and restart the controller?`)) {
+      return;
+    }
+    busy = true;
+    busyAction = 'rollback';
+    notice = null;
+    try {
+      await apiFetch<UpdaterStatus>('/api/updater/rollback', { method: 'POST' });
+      notice = `Restored ${targetLabel}. Restarting controller...`;
+      onRefresh();
+    } catch (e) {
+      notice = e instanceof Error ? e.message : 'Rollback failed';
+    } finally {
+      busy = false;
+      busyAction = null;
     }
   }
 </script>
@@ -258,47 +411,239 @@
       </div>
     </section>
 
-    <!-- Signed GitHub Auto-Updater -->
+    <!-- Software Updates -->
     {#if updater}
-      <section class="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+      {@const badge = updaterBadge(updater.state)}
+      {@const latestDate = formatReleaseDate(updater.latest_release?.published_at)}
+      {@const rollbackLabel = updater.rollback_version
+        ? formatVersion(updater.rollback_version)
+        : 'Previous Version'}
+      <section class="space-y-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 class="text-sm font-semibold">Signed GitHub Auto-Updater</h3>
-          {#if notice}
-            <span class="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">{notice}</span>
-          {/if}
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-slate-100">Software Updates</h3>
+            <span class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+              Ed25519 Signed
+            </span>
+            <HelpTip text="Downloads are verified with SHA-256 and an embedded Ed25519 public key before replacing the controller binary. Active watering finishes before any restart, and the previous version is kept for one-click rollback." />
+          </div>
+          <span class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold {badge.cls}">
+            {badge.label}
+          </span>
         </div>
-        <p class="text-slate-400">
-          Repository: <span class="font-mono text-slate-200">{updater.repo}</span> · Current:
-          <span class="font-mono text-emerald-300">v{updater.current_version}</span> · Private Repo PAT:
-          <span class="text-slate-200">{updater.token_configured ? 'Configured' : 'Not set'}</span> · State:
-          <span class="font-semibold text-slate-100">{updater.state.state}</span>
-        </p>
+
+        <!-- Installed vs Latest Version Cards -->
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div class="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
+            <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Installed Version
+            </div>
+            <div class="mt-1 flex items-baseline gap-2">
+              <span class="font-mono text-base font-bold text-slate-100">
+                {formatVersion(updater.current_version)}
+              </span>
+              {#if updater.state.state === 'up_to_date'}
+                <span class="text-[11px] text-emerald-400">Latest</span>
+              {/if}
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500">
+              {#if updater.rollback_available}
+                Rollback backup saved: <span class="font-mono text-slate-300">{rollbackLabel}</span>
+              {:else}
+                Currently running firmware
+              {/if}
+            </p>
+          </div>
+
+          <div
+            class="rounded-lg border p-3.5 {updater.state.state === 'available'
+              ? 'border-emerald-500/40 bg-emerald-500/5'
+              : 'border-slate-800 bg-slate-950/70'}"
+          >
+            <div class="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Latest Available
+            </div>
+            <div class="mt-1 flex items-baseline gap-2">
+              {#if updater.latest_version}
+                <span
+                  class="font-mono text-base font-bold {updater.state.state === 'available'
+                    ? 'text-emerald-300'
+                    : 'text-slate-200'}"
+                >
+                  {formatVersion(updater.latest_version)}
+                </span>
+                {#if updater.state.state === 'available'}
+                  <span class="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    New
+                  </span>
+                {/if}
+              {:else}
+                <span class="font-mono text-base font-semibold text-slate-500">—</span>
+              {/if}
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500">
+              {#if latestDate}
+                Released {latestDate}
+              {:else if updater.state.state === 'up_to_date'}
+                You are on the latest release
+              {:else}
+                Click "Check for Updates" to check now
+              {/if}
+            </p>
+          </div>
+        </div>
+
+        <!-- Contextual Notices & Errors -->
         {#if updater.state.state === 'failed'}
-          <p class="text-rose-300">{updater.state.reason}</p>
+          <div class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-200">
+            <p class="font-medium text-rose-300">Could not complete update check</p>
+            <p class="mt-0.5 text-[11px] text-rose-200/90">{updater.state.reason}</p>
+            {#if !updater.token_configured}
+              <p class="mt-1 text-[11px] text-slate-400">
+                Tip: If updates are hosted in a private repository, configure <code class="font-mono text-slate-300">SPRINKLRS_GITHUB_TOKEN</code> in the service environment.
+              </p>
+            {/if}
+          </div>
+        {:else if updater.state.state === 'deferred_valves_active'}
+          <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-200">
+            <span class="font-mono font-semibold">{formatVersion(updater.state.version)}</span> is verified and ready.
+            Installation will complete automatically as soon as active valves close.
+          </div>
+        {:else if updater.state.state === 'ready_to_restart'}
+          <div class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+            Controller is restarting into <span class="font-mono font-semibold">{formatVersion(updater.state.version)}</span>.
+            The page will reconnect automatically in a few seconds.
+          </div>
+        {:else if notice}
+          <div class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sky-200">
+            {notice}
+          </div>
         {/if}
-        <div class="flex flex-wrap gap-2 pt-1">
+
+        <!-- Action Buttons -->
+        <div class="flex flex-wrap items-center gap-2 pt-0.5">
           <button
             disabled={busy}
-            onclick={() => updaterAction('/api/updater/check', 'Checked GitHub Releases')}
-            class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 font-medium hover:bg-slate-700 disabled:opacity-40"
+            onclick={checkForUpdates}
+            class="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-40"
           >
-            Check GitHub Releases
+            {busyAction === 'check' ? 'Checking...' : 'Check for Updates'}
           </button>
+
           <button
             disabled={busy || updater.state.state !== 'available'}
-            onclick={() => updaterAction('/api/updater/install', 'Started verified update install')}
-            class="rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+            onclick={installUpdate}
+            class="rounded-lg bg-emerald-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
           >
-            Verify & Install
+            {#if busyAction === 'install'}
+              Verifying & Installing...
+            {:else if updater.state.state === 'available'}
+              Verify & Install {formatVersion(updater.state.latest)}
+            {:else}
+              Verify & Install
+            {/if}
           </button>
+
+          {#if updater.latest_release}
+            <button
+              type="button"
+              onclick={() => (showChangelog = !showChangelog)}
+              class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-2 font-medium text-sky-300 hover:bg-sky-500/20"
+            >
+              {showChangelog
+                ? 'Hide Changelog'
+                : `What's New (${formatVersion(updater.latest_release.version)})`}
+            </button>
+          {/if}
+
           <button
-            disabled={busy}
-            onclick={() => updaterAction('/api/updater/rollback', 'Rolled back to .prev binary')}
-            class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 font-medium text-amber-300 hover:bg-amber-500/25 disabled:opacity-40"
+            disabled={busy || !updater.rollback_available}
+            onclick={rollbackUpdate}
+            title={updater.rollback_available
+              ? `Restore ${rollbackLabel} and restart the controller`
+              : 'A rollback backup is saved automatically the first time you install an update'}
+            class="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3.5 py-2 font-medium text-amber-300 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:border-slate-800 disabled:bg-slate-900 disabled:text-slate-500"
           >
-            Rollback .prev
+            {#if busyAction === 'rollback'}
+              Rolling Back...
+            {:else if updater.rollback_available}
+              Rollback to {rollbackLabel}
+            {:else}
+              Rollback Unavailable
+            {/if}
           </button>
         </div>
+
+        <!-- Collapsible Release Notes / Changelog Drawer -->
+        {#if showChangelog && updater.latest_release}
+          <div class="rounded-lg border border-slate-800 bg-slate-950/80 p-4">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+              <div>
+                <h4 class="text-xs font-semibold text-slate-100">
+                  {updater.latest_release.title || `Release ${formatVersion(updater.latest_release.version)}`}
+                </h4>
+                {#if latestDate}
+                  <p class="text-[11px] text-slate-400">Published {latestDate}</p>
+                {/if}
+              </div>
+              {#if updater.latest_release.html_url}
+                <a
+                  href={updater.latest_release.html_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="text-[11px] font-medium text-sky-400 hover:text-sky-300 hover:underline"
+                >
+                  View full release ↗
+                </a>
+              {/if}
+            </div>
+
+            {#if parsedNotes.length === 0}
+              <p class="text-slate-400">No release notes were published for this version.</p>
+            {:else}
+              <div class="max-h-72 space-y-2 overflow-y-auto pr-1 text-xs leading-relaxed">
+                {#each parsedNotes as block}
+                  {#if block.kind === 'heading'}
+                    <h5 class="pt-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400 first:pt-0">
+                      {#each block.tokens as t}{t.text}{/each}
+                    </h5>
+                  {:else if block.kind === 'bullet'}
+                    <div class="flex items-start gap-2 pl-1 text-slate-200">
+                      <span class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400/80"></span>
+                      <p>
+                        {#each block.tokens as t}
+                          {#if t.kind === 'code'}
+                            <code class="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-sky-300">{t.text}</code>
+                          {:else if t.kind === 'bold'}
+                            <strong class="font-semibold text-slate-100">{t.text}</strong>
+                          {:else}
+                            {t.text}
+                          {/if}
+                        {/each}
+                      </p>
+                    </div>
+                  {:else}
+                    <p class="text-slate-300">
+                      {#each block.tokens as t}
+                        {#if t.kind === 'code'}
+                          <code class="rounded bg-slate-800 px-1 py-0.5 font-mono text-[11px] text-sky-300">{t.text}</code>
+                        {:else if t.kind === 'bold'}
+                          <strong class="font-semibold text-slate-100">{t.text}</strong>
+                        {:else}
+                          {t.text}
+                        {/if}
+                      {/each}
+                    </p>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <p class="text-[11px] text-slate-500">
+          Automatic update checks run every 6 hours. Every release is cryptographically verified before swapping.
+        </p>
       </section>
     {/if}
 

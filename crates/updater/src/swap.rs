@@ -23,16 +23,33 @@ fn set_executable(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+fn prev_version_path(current_bin: &Path) -> PathBuf {
+    current_bin.with_extension("prev.version")
+}
+
+/// Returns `(rollback_available, rollback_version)` for the backup `.prev` binary beside `current_bin`.
+pub fn rollback_info(current_bin: &Path) -> (bool, Option<String>) {
+    let backup_bin = current_bin.with_extension("prev");
+    if !backup_bin.exists() {
+        return (false, None);
+    }
+    let version = fs::read_to_string(prev_version_path(current_bin))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (true, version)
+}
+
 /// Performs an atomic binary replacement with backup preservation for rollback.
 ///
 /// Refuses to swap if any irrigation valve is currently energized.
-/// Handles cross-mount / bind-mount boundaries (e.g. systemd `ReadWritePaths` where
-/// `/var/lib/sprinklrs` and `/opt/sprinklrs` are distinct mount points) by copying to a
-/// sibling file beside `current_bin` before executing the final atomic `fs::rename`.
+/// Records `previous_version` beside the `.prev` backup so the UI can display the exact
+/// version a rollback will restore.
 pub fn atomic_swap_binary(
     current_bin: &Path,
     staged_bin: &Path,
     active_valve_count: usize,
+    previous_version: &str,
 ) -> Result<PathBuf, SwapError> {
     if active_valve_count > 0 {
         return Err(SwapError::ValvesActive {
@@ -44,6 +61,12 @@ pub fn atomic_swap_binary(
     if current_bin.exists() {
         fs::copy(current_bin, &backup_bin)?;
         let _ = set_executable(&backup_bin);
+        let ver_str = if previous_version.starts_with('v') {
+            previous_version.to_string()
+        } else {
+            format!("v{previous_version}")
+        };
+        let _ = fs::write(prev_version_path(current_bin), ver_str);
     }
 
     // Try direct atomic rename first; if EXDEV (cross-device / systemd bind-mount boundary),
@@ -68,8 +91,11 @@ pub fn atomic_swap_binary(
     }
 }
 
-/// Atomically restores the `.prev` backup binary if valves are idle.
-pub fn rollback_binary(current_bin: &Path, active_valve_count: usize) -> Result<(), SwapError> {
+/// Atomically restores the `.prev` backup binary if valves are idle, returning the restored version if known.
+pub fn rollback_binary(
+    current_bin: &Path,
+    active_valve_count: usize,
+) -> Result<Option<String>, SwapError> {
     if active_valve_count > 0 {
         return Err(SwapError::ValvesActive {
             active_count: active_valve_count,
@@ -79,9 +105,11 @@ pub fn rollback_binary(current_bin: &Path, active_valve_count: usize) -> Result<
     if !backup_bin.exists() {
         return Err(SwapError::BackupNotFound(backup_bin));
     }
+    let (_, prev_ver) = rollback_info(current_bin);
     fs::rename(&backup_bin, current_bin)?;
     set_executable(current_bin)?;
-    Ok(())
+    let _ = fs::remove_file(prev_version_path(current_bin));
+    Ok(prev_ver)
 }
 
 #[cfg(test)]
@@ -99,19 +127,24 @@ mod tests {
         fs::write(&current, b"v1-binary").unwrap();
         fs::write(&staged, b"v2-binary").unwrap();
 
+        assert_eq!(rollback_info(&current), (false, None));
+
         // Must refuse while valves are active
-        let err = atomic_swap_binary(&current, &staged, 1).unwrap_err();
+        let err = atomic_swap_binary(&current, &staged, 1, "0.1.4").unwrap_err();
         assert!(matches!(err, SwapError::ValvesActive { active_count: 1 }));
         assert_eq!(fs::read(&current).unwrap(), b"v1-binary");
 
-        // Succeeds when idle
-        let backup = atomic_swap_binary(&current, &staged, 0).unwrap();
+        // Succeeds when idle and records rollback version
+        let backup = atomic_swap_binary(&current, &staged, 0, "0.1.4").unwrap();
         assert_eq!(fs::read(&current).unwrap(), b"v2-binary");
         assert_eq!(fs::read(&backup).unwrap(), b"v1-binary");
+        assert_eq!(rollback_info(&current), (true, Some("v0.1.4".to_string())));
 
-        // Rollback restores v1
-        rollback_binary(&current, 0).unwrap();
+        // Rollback restores v1 and returns previous version label
+        let restored_ver = rollback_binary(&current, 0).unwrap();
+        assert_eq!(restored_ver, Some("v0.1.4".to_string()));
         assert_eq!(fs::read(&current).unwrap(), b"v1-binary");
+        assert_eq!(rollback_info(&current), (false, None));
 
         let _ = fs::remove_dir_all(&dir);
     }
