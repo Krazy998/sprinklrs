@@ -58,6 +58,11 @@
               Rain: {day.rain_mm.toFixed(1)} mm
             </p>
           {/if}
+          {#if day.past_rain_48h_mm !== null && day.past_rain_48h_mm > 0}
+            <p class={day.weather_decision.type === 'skip_recent_rain' ? 'font-medium text-amber-300' : 'text-slate-500'}>
+              Prev 48h: {day.past_rain_48h_mm.toFixed(1)} mm
+            </p>
+          {/if}
           {#if day.eto_mm !== null}
             <p>ETo: {day.eto_mm.toFixed(1)} mm</p>
           {/if}
@@ -67,6 +72,10 @@
           {#if day.weather_decision.type === 'run_scaled'}
             <span class="inline-block rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
               Scale {day.scale_pct}%
+            </span>
+          {:else if day.weather_decision.type === 'skip_recent_rain'}
+            <span class="inline-block rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+              Skip: Prev Rain ({(day.weather_decision.past_rain_mm_tenths / 10).toFixed(1)}mm)
             </span>
           {:else}
             <span class="inline-block rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
@@ -82,15 +91,22 @@
             {#each day.runs as r}
               <div
                 class="rounded-lg p-2 text-[11px] {r.skipped
-                  ? 'border border-slate-800 bg-slate-950/50 text-slate-500 line-through'
+                  ? 'border border-amber-500/25 bg-slate-950/60 text-slate-400'
                   : 'border border-emerald-500/30 bg-emerald-950/30 text-emerald-100'}"
               >
-                <div class="flex justify-between font-medium">
+                <div class="flex justify-between font-medium {r.skipped ? 'line-through opacity-70' : ''}">
                   <span>{r.start_time_local}</span>
-                  <span>{formatDuration(r.scaled_duration_secs)}</span>
+                  <span>{formatDuration(r.skipped ? r.total_duration_secs : r.scaled_duration_secs)}</span>
                 </div>
-                <p class="truncate text-[10px] opacity-80">{r.program_name}</p>
+                <p class="truncate text-[10px] {r.skipped ? 'line-through opacity-70' : 'opacity-80'}">
+                  {r.program_name}
+                </p>
                 <p class="text-[10px] opacity-60">Z{r.zones.join(', Z')}</p>
+                {#if r.skipped && r.skip_reason}
+                  <p class="mt-1 text-[10px] font-medium leading-tight text-amber-300">
+                    {r.skip_reason}
+                  </p>
+                {/if}
               </div>
             {/each}
           {/if}

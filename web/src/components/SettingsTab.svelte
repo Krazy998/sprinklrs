@@ -79,6 +79,7 @@
     longitude: 0,
     baseline_eto_mm: 4.5,
     pre_rain_skip_mm: 5.0,
+    recent_rain_skip_mm: 10.0,
     freeze_guard_c: 2.0,
     wind_guard_kph: 30.0,
     heatwave_temp_c: 35.0,
@@ -647,6 +648,13 @@
               <HelpTip text="Skips scheduled watering when Open-Meteo forecasts at least this many millimeters of rain over the next 24 hours." />
             </span>
             <input type="number" step="0.5" bind:value={draftWeather.pre_rain_skip_mm} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
+          </label>
+          <label>
+            <span class="text-slate-400">
+              Recent Rain Skip (48h mm)
+              <HelpTip text="Skips scheduled watering when total observed rainfall over the previous 48 hours (Open-Meteo past_days=2) meets or exceeds this threshold. Set to 0 to disable." />
+            </span>
+            <input type="number" min={0} step="0.5" bind:value={draftWeather.recent_rain_skip_mm} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
           </label>
           <label>
             <span class="text-slate-400">

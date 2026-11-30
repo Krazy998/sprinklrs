@@ -11,15 +11,18 @@
 
 | HA Platform | Entity | Purpose |
 | --- | --- | --- |
-| `valve` | Zone 1..N | Open/close individual irrigation zones with live state |
-| `switch` | System Pause, Rain Delay | Pause queue or toggle 24h rain delay |
-| `button` | Emergency All-Off, Skip Zone, Check Updates | Instant operational actions |
-| `number` | Rain Delay Hours, Quick-Run Minutes | Adjustable control parameters |
-| `sensor` | Weather ETo Scale (%), Flow Rate (L/min), Active Remaining (s) | Live telemetry & weather scaling |
-| `binary_sensor` | Rain Sensor, Soil Wet, Leak/Burst Alarm | Hardware sensor & safety states |
-| `update` | Firmware Update | Reports latest GitHub release & triggers safe idle-deferred install |
+| `valve` | Zone 1..N | Open/close individual enabled irrigation zones with live state |
+| `switch` | System Pause, Rain Delay | Toggle persistent Standby/Pause or 24h rain delay |
+| `button` | Emergency All-Off, Skip Active Zone, Zone Walk-Test, Clear Safety Alarms, Check Firmware Updates | Instant operational actions |
+| `number` | Rain Delay Hours (`0–168h`), Default Quick-Run Minutes (`1–120m`), Global Water Scale (`10–200%`) | Adjustable control parameters |
+| `sensor` | Weather ETo Scale (`%`), Water Flow Rate (`L/min`), **Total Water Metered (`L`, `device_class: water`, `state_class: total_increasing`)**, Previous 48h Rainfall (`mm`), Active Zone Remaining (`s`), Next Scheduled Run, Last Safety Trip | Live telemetry, scheduling status, and **HA Energy / Water Dashboard** integration |
+| `binary_sensor` | Rain Sensor, Soil Moisture Wet, Leak / Burst Alarm, Blackout Window Active | Hardware sensor & restriction/safety states (disabled GPIO sensors automatically publish `unavailable` instead of false `Dry` / `0 L/min`) |
+| `update` | Firmware | Reports latest GitHub release & triggers safe idle-deferred install |
 
-Discovery payloads are published retained under `homeassistant/<component>/sprinklrs/<object_id>/config` referencing a shared `sprinklrs` device block.
+Discovery payloads are published retained under `homeassistant/<component>/sprinklrs/<object_id>/config` referencing a shared `sprinklrs` device block. MQTT authentication (username/password) and encrypted MQTTS (system root CAs, custom CA PEM, or LAN self-signed skip-verify) are configured in **Settings → Home Assistant MQTT Auto-Discovery**.
+
+### Home Assistant Energy / Water Dashboard
+Because **Total Water Metered** publishes `device_class: water` and `state_class: total_increasing` in Liters (`L`), you can add it directly under **Settings → Dashboards → Energy → Water consumption → Add water source**!
 
 ---
 

@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::atomic::Ordering;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use sprinklrs_core::model::ZoneId;
 
@@ -85,7 +85,7 @@ pub struct SystemInfoResponse {
     pub mqtt_enabled: bool,
     pub mqtt_connected: bool,
     pub mqtt_last_error: Option<String>,
-    pub weather_last_fetched: Option<DateTime<Utc>>,
+    pub weather_last_fetched: Option<Timestamp>,
     pub datetime: DateTimeInfo,
     pub gpio: GpioDiagnostics,
 }
@@ -221,7 +221,7 @@ fn format_tz_label(offset_mins: i32, configured_tz: Option<&str>, use_system: bo
 }
 
 pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
-    let now_utc = Utc::now();
+    let now_utc = Timestamp::now();
     let settings = state
         .engine
         .lock()
@@ -249,8 +249,8 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
         .map(|r| *r)
         .unwrap_or_default();
 
-    let tz_offset = settings.effective_tz_offset_mins();
-    let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
+    let tz_offset = settings.effective_tz_offset_mins_at(now_utc);
+    let local_dt = settings.local_datetime_at(now_utc);
     let db_path = state.data_dir.join("sprinklrs.db");
     let db_size_kb = fs::metadata(&db_path).ok().map(|m| m.len() / 1024);
 
@@ -413,8 +413,8 @@ pub async fn collect_system_info(state: &AppState) -> SystemInfoResponse {
         mqtt_last_error,
         weather_last_fetched,
         datetime: DateTimeInfo {
-            utc_iso: now_utc.to_rfc3339(),
-            local_formatted: local_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+            utc_iso: now_utc.to_string(),
+            local_formatted: local_dt.strftime("%Y-%m-%d %H:%M:%S").to_string(),
             timezone_offset_mins: tz_offset,
             timezone_label: format_tz_label(
                 tz_offset,

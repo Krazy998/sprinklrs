@@ -36,6 +36,14 @@ jobs:
         run: npm run check
       - name: Build embedded PWA bundle
         run: npm run build
+      - name: Syntax-check Home Assistant Lovelace card
+        working-directory: .
+        run: node --check homeassistant/sprinklrs-card.js
+      - name: Syntax-check installer & release signing scripts
+        working-directory: .
+        run: |
+          bash -n deploy/install.sh
+          python3 -m py_compile scripts/sign_release.py
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist
@@ -61,9 +69,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run unit & integration tests
-        run: cargo test --workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run unit & API integration tests
+        run: cargo test --workspace --locked
+      - name: Smoke-test CLI flags
+        run: |
+          cargo run --locked --bin sprinklrs -- --help >/dev/null
+          cargo run --locked --bin sprinklrs -- --data-dir /tmp/ci-reset-smoke --reset-admin
+          rm -rf /tmp/ci-reset-smoke
 
   audit:
     name: Security Audit (cargo-audit)

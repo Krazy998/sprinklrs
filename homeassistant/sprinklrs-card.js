@@ -7,7 +7,7 @@
  * pause, rain delay, skip, emergency all-off, and firmware entities map automatically.
  */
 
-const CARD_VERSION = "0.1.2";
+const CARD_VERSION = "0.1.5";
 
 class SprinklrsCard extends HTMLElement {
   constructor() {
@@ -158,14 +158,22 @@ class SprinklrsCard extends HTMLElement {
       rainDelaySwitch: match(switches, "rain_delay", "rain delay"),
       emergencyBtn: match(buttons, "emergency", "all_off", "all-off"),
       skipBtn: match(buttons, "skip"),
+      walkTestBtn: match(buttons, "walk_test", "walk-test", "walk test"),
+      clearAlarmsBtn: match(buttons, "clear_alarms", "clear safety"),
       quickRunNum: match(numbers, "quick_run", "quick-run"),
       rainDelayHrsNum: match(numbers, "rain_delay_hours", "rain delay hours"),
+      waterScaleNum: match(numbers, "water_scale", "water scale"),
       etoSensor: match(sensors, "weather_eto", "eto_scale", "weather scale"),
       flowSensor: match(sensors, "flow_rate", "flow"),
+      totalWaterSensor: match(sensors, "total_water", "total water"),
+      pastRainSensor: match(sensors, "past_rain", "previous 48h"),
+      nextRunSensor: match(sensors, "next_run", "next scheduled"),
+      lastTripSensor: match(sensors, "last_safety_trip", "last safety"),
       remainingSensor: match(sensors, "remaining"),
       rainBinary: match(binaries, "rain"),
       soilBinary: match(binaries, "soil"),
       leakBinary: match(binaries, "leak", "burst"),
+      blackoutBinary: match(binaries, "blackout"),
       firmwareUpdate: updates[0] || null,
     };
   }
@@ -238,12 +246,18 @@ class SprinklrsCard extends HTMLElement {
       map.pauseSwitch?.stateObj.state,
       map.rainDelaySwitch?.stateObj.state,
       map.quickRunNum?.stateObj.state,
+      map.waterScaleNum?.stateObj.state,
       map.etoSensor?.stateObj.state,
       map.flowSensor?.stateObj.state,
+      map.totalWaterSensor?.stateObj.state,
+      map.pastRainSensor?.stateObj.state,
+      map.nextRunSensor?.stateObj.state,
+      map.lastTripSensor?.stateObj.state,
       map.remainingSensor?.stateObj.state,
       map.rainBinary?.stateObj.state,
       map.soilBinary?.stateObj.state,
       map.leakBinary?.stateObj.state,
+      map.blackoutBinary?.stateObj.state,
       map.firmwareUpdate?.stateObj.state,
       map.firmwareUpdate?.stateObj.attributes?.installed_version,
       map.firmwareUpdate?.stateObj.attributes?.latest_version,
@@ -258,17 +272,23 @@ class SprinklrsCard extends HTMLElement {
     const openValves = map.valves.filter((v) => v.stateObj.state === "open");
     const isPaused = map.pauseSwitch?.stateObj.state === "on";
     const isRainDelay = map.rainDelaySwitch?.stateObj.state === "on";
+    const isBlackout = map.blackoutBinary?.stateObj.state === "on";
     const isLeak = map.leakBinary?.stateObj.state === "on";
+    const lastTrip = map.lastTripSensor?.stateObj.state;
+    const hasSafetyAlert = isLeak || (lastTrip && lastTrip !== "None" && lastTrip !== "unknown" && lastTrip !== "unavailable");
+    const nextRun = map.nextRunSensor?.stateObj.state;
     const remainingSecs = Number(map.remainingSensor?.stateObj.state || 0);
     const quickMins = Math.round(Number(map.quickRunNum?.stateObj.state || 10));
     const quickMin = Number(map.quickRunNum?.stateObj.attributes?.min ?? 1);
     const quickMax = Number(map.quickRunNum?.stateObj.attributes?.max ?? 60);
 
-    let subtitle = "Idle · Tap any zone to quick-run";
+    let subtitle = nextRun && nextRun !== "None scheduled" && nextRun !== "unknown" && nextRun !== "unavailable"
+      ? `Next: ${nextRun}`
+      : "Idle · Tap any zone to quick-run";
     if (!online) {
       subtitle = "Offline · Waiting for MQTT availability";
     } else if (isPaused) {
-      subtitle = "System Paused · Valves closed";
+      subtitle = "Standby / Paused · Valves closed";
     } else if (openValves.length > 0) {
       const names = openValves.map((v) => this._cleanZoneName(v, deviceName)).join(", ");
       subtitle = remainingSecs > 0
@@ -276,11 +296,17 @@ class SprinklrsCard extends HTMLElement {
         : `${names} · Running`;
     } else if (isRainDelay) {
       subtitle = "Rain Delay active · Scheduled runs paused";
+    } else if (isBlackout) {
+      subtitle = "Blackout window active · Scheduled starts blocked";
     }
 
     const etoVal = map.etoSensor?.stateObj.state;
-    const flowVal = map.flowSensor?.stateObj.state;
-    const rainWet = map.rainBinary?.stateObj.state === "on";
+    const waterScaleVal = map.waterScaleNum?.stateObj.state;
+    const flowState = map.flowSensor?.stateObj.state;
+    const flowDisabled = !flowState || flowState === "unavailable" || flowState === "unknown";
+    const rainState = map.rainBinary?.stateObj.state;
+    const rainDisabled = !rainState || rainState === "unavailable" || rainState === "unknown";
+    const rainWet = rainState === "on";
     const fwInstalled = map.firmwareUpdate?.stateObj.attributes?.installed_version;
     const fwUpdateAvail = map.firmwareUpdate?.stateObj.state === "on";
     const cols = Math.max(1, Math.min(4, Number(this._config.columns) || 2));
@@ -561,12 +587,20 @@ class SprinklrsCard extends HTMLElement {
           ${map.emergencyBtn ? `<button class="stop-btn" id="emergencyBtn" type="button">■ All Off</button>` : ""}
         </div>
 
-        ${isLeak ? `<div class="alert">⚠ Leak / Burst Flow Alarm Triggered</div>` : ""}
+        ${
+          hasSafetyAlert
+            ? `<div class="alert" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                 <span>⚠ ${this._escapeHtml(lastTrip && lastTrip !== "None" ? lastTrip : "Leak / Burst Flow Alarm Triggered")}</span>
+                 ${map.clearAlarmsBtn ? `<button type="button" id="clearAlarmsBtn" class="ctl-btn" style="padding:3px 8px;font-size:11px;">Clear</button>` : ""}
+               </div>`
+            : ""
+        }
 
         <div class="chips">
           ${map.etoSensor ? `<button type="button" class="chip" data-more="${map.etoSensor.id}"><span class="chip-label">ETo</span><span class="chip-val">${this._escapeHtml(etoVal)}%</span></button>` : ""}
-          ${map.flowSensor ? `<button type="button" class="chip" data-more="${map.flowSensor.id}"><span class="chip-label">Flow</span><span class="chip-val">${this._escapeHtml(flowVal)} L/m</span></button>` : ""}
-          ${map.rainBinary ? `<button type="button" class="chip" data-more="${map.rainBinary.id}"><span class="chip-label">Rain</span><span class="chip-val">${rainWet ? "Wet" : "Dry"}</span></button>` : ""}
+          ${map.waterScaleNum && Number(waterScaleVal) !== 100 ? `<button type="button" class="chip" data-more="${map.waterScaleNum.id}"><span class="chip-label">Scale</span><span class="chip-val">${this._escapeHtml(waterScaleVal)}%</span></button>` : ""}
+          ${map.flowSensor ? `<button type="button" class="chip" data-more="${map.flowSensor.id}"><span class="chip-label">Flow</span><span class="chip-val">${flowDisabled ? "Disabled" : `${this._escapeHtml(flowState)} L/m`}</span></button>` : ""}
+          ${map.rainBinary ? `<button type="button" class="chip" data-more="${map.rainBinary.id}"><span class="chip-label">Rain</span><span class="chip-val">${rainDisabled ? "Disabled" : rainWet ? "Wet" : "Dry"}</span></button>` : ""}
           ${map.firmwareUpdate ? `<button type="button" class="chip ${fwUpdateAvail ? "update-avail" : ""}" data-more="${map.firmwareUpdate.id}"><span class="chip-label">FW</span><span class="chip-val">${fwUpdateAvail ? "Update Ready" : `v${this._escapeHtml(fwInstalled || "?")}`}</span></button>` : ""}
         </div>
 
@@ -655,6 +689,13 @@ class SprinklrsCard extends HTMLElement {
     if (skipBtn && map.skipBtn) {
       skipBtn.addEventListener("click", () =>
         this._call("button", "press", { entity_id: map.skipBtn.id })
+      );
+    }
+
+    const clearAlarmsBtn = this.shadowRoot.getElementById("clearAlarmsBtn");
+    if (clearAlarmsBtn && map.clearAlarmsBtn) {
+      clearAlarmsBtn.addEventListener("click", () =>
+        this._call("button", "press", { entity_id: map.clearAlarmsBtn.id })
       );
     }
 

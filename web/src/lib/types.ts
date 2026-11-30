@@ -65,8 +65,21 @@ export interface Program {
 export type WeatherDecision =
   | { type: 'run_scaled'; scale_pct: number }
   | { type: 'skip_pre_rain' }
+  | { type: 'skip_recent_rain'; past_rain_mm_tenths: number }
   | { type: 'skip_freeze' }
   | { type: 'skip_high_wind' };
+
+export interface NextScheduledRun {
+  program_id: number;
+  program_name: string;
+  date: string;
+  weekday: string;
+  start_time_local: string;
+  duration_secs: number;
+  skipped: boolean;
+  skip_reason: string | null;
+  zones: number[];
+}
 
 export interface QueueItemSnapshot {
   id: number;
@@ -93,6 +106,8 @@ export interface ControllerSnapshot {
   weather_scale_pct: number;
   manual_water_scale_pct: number;
   weather_decision: WeatherDecision;
+  past_rain_48h_mm: number;
+  next_scheduled_run: NextScheduledRun | null;
   rain_sensor_enabled: boolean;
   rain_sensor_active: boolean;
   soil_sensor_enabled: boolean;
@@ -120,6 +135,7 @@ export interface DayPreview {
   weekday: string;
   eto_mm: number | null;
   rain_mm: number | null;
+  past_rain_48h_mm: number | null;
   temp_max_c: number | null;
   temp_min_c: number | null;
   wind_max_kph: number | null;
@@ -134,6 +150,7 @@ export interface WeatherPolicy {
   longitude: number;
   baseline_eto_mm: number;
   pre_rain_skip_mm: number;
+  recent_rain_skip_mm: number;
   freeze_guard_c: number;
   wind_guard_kph: number;
   heatwave_temp_c: number;

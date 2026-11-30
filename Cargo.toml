@@ -22,14 +22,13 @@ sprinklrs-updater = { path = "crates/updater" }
 anyhow = "1"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }
-chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 mime_guess = "2"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }

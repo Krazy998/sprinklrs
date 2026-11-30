@@ -68,10 +68,12 @@ Just like Proxmox Community Scripts, the installer launches an interactive menu 
 1. Open `http://<raspberry-pi-ip>:8080` in your browser (or install it as an offline-first PWA on your phone).
 2. Complete the **Create Admin Account** screen (Argon2id hashed password, `HttpOnly` session cookie).
 3. Go to **Settings**:
-   - Select your **OSPi Expansion Boards** count (`8–72` stations) and rename/disable unused zones + verify **Max Fuse (s)** limits.
-   - Set your **Latitude / Longitude** and **Timezone** (`Auto` uses your Pi's OS timezone with automatic DST), then click **Save Weather Settings**.
+   - Select your **OSPi Expansion Boards** count (`8–72` stations), assign zone categories, configure **Expected L/min** / weather & rain overrides, disable unused zones, and verify **Max Fuse (s)** limits.
+   - Set your **Latitude / Longitude**, **Timezone** (`Auto` tracks your Pi's OS timezone with automatic DST), **Recent Rain Skip (48h mm)**, and optional **Watering Blackout Window**, then click **Save Weather Settings**.
+   - *(Optional)* Enable physical GPIO sensors (rain, soil, pulse flow meter + `pulses/L` rate) under **GPIO Sensors & Pulse Flow Meter**.
+   - *(Optional)* Enable **HTTPS / TLS** (auto-generated self-signed certificate with one-click `.crt` download, or paste/upload your own PEM cert & key).
    - *(Optional)* Configure **Home Assistant MQTT Auto-Discovery** (username, password, TLS) and click **Save MQTT Settings**.
-4. Open the **System** tab to verify live OSPi 74HC595 GPIO pins, shift-register bitmasks, Pi CPU temp, memory footprint, and signed GitHub auto-updater status.
+4. Open the **System** tab to verify live OSPi 74HC595 GPIO pins, shift-register bitmasks, Pi CPU temp, memory footprint, live activity log, and signed GitHub auto-updater status.
 
 ---
 
@@ -82,7 +84,12 @@ Just like Proxmox Community Scripts, the installer launches an interactive menu 
 sudo systemctl status sprinklrs
 sudo journalctl -u sprinklrs -f
 
-# Restart after an idle-deferred auto-update swap
+# Reset forgotten administrator password (returns web UI to first-run setup)
+sudo systemctl stop sprinklrs \
+  && sudo -u sprinkler /opt/sprinklrs/sprinklrs --data-dir /var/lib/sprinklrs --reset-admin \
+  && sudo systemctl start sprinklrs
+
+# Restart service manually if needed
 sudo systemctl restart sprinklrs
 
 # Re-run the interactive manager to update, inspect logs, or uninstall cleanly

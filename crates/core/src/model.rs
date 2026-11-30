@@ -1,5 +1,6 @@
-use chrono::{DateTime, Local, NaiveDate, Offset, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime as CivilDateTime};
+use jiff::tz::{Offset, TimeZone};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::weather::{WeatherDecision, WeatherPolicy};
@@ -406,29 +407,34 @@ impl SystemSettings {
         else {
             return Ok(None);
         };
-        let parsed: Tz = raw
-            .parse()
-            .map_err(|_| format!("unknown IANA timezone `{raw}`"))?;
-        Ok(Some(parsed.name().to_string()))
+        let parsed = TimeZone::get(raw).map_err(|_| format!("unknown IANA timezone `{raw}`"))?;
+        Ok(Some(parsed.iana_name().unwrap_or(raw).to_string()))
     }
 
-    /// Returns the active UTC offset in minutes at `utc`, respecting IANA DST rules or host OS timezone.
-    pub fn effective_tz_offset_mins_at(&self, utc: DateTime<Utc>) -> i32 {
+    /// Returns the active UTC offset in minutes at `ts`, respecting IANA DST rules or host OS timezone.
+    pub fn effective_tz_offset_mins_at(&self, ts: Timestamp) -> i32 {
         if let Some(name) = self.timezone.as_deref() {
-            if let Ok(tz) = name.parse::<Tz>() {
-                return utc.with_timezone(&tz).offset().fix().local_minus_utc() / 60;
+            if let Ok(tz) = TimeZone::get(name) {
+                return tz.to_offset(ts).seconds() / 60;
             }
         }
         if self.use_system_timezone {
-            utc.with_timezone(&Local).offset().local_minus_utc() / 60
+            TimeZone::system().to_offset(ts).seconds() / 60
         } else {
             self.timezone_offset_mins
         }
     }
 
+    /// Converts `ts` into the controller's local civil `DateTime` (DST-aware).
+    pub fn local_datetime_at(&self, ts: Timestamp) -> CivilDateTime {
+        let offset_mins = self.effective_tz_offset_mins_at(ts);
+        let offset = Offset::from_seconds(offset_mins * 60).unwrap_or(Offset::UTC);
+        offset.to_datetime(ts)
+    }
+
     /// Returns the active UTC offset in minutes right now.
     pub fn effective_tz_offset_mins(&self) -> i32 {
-        self.effective_tz_offset_mins_at(Utc::now())
+        self.effective_tz_offset_mins_at(Timestamp::now())
     }
 }
 
@@ -458,8 +464,8 @@ pub struct RunLogEntry {
     pub id: i64,
     pub zone_id: ZoneId,
     pub zone_name: String,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub ended_at: Timestamp,
     pub duration_secs: u32,
     pub flow_liters: f64,
     pub source: String,
@@ -521,7 +527,7 @@ pub struct QueueItemSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventLogEntry {
     pub id: i64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub level: String,
     pub category: String,
     pub message: String,
@@ -531,21 +537,44 @@ pub struct EventLogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigBackup {
     pub format_version: u32,
-    pub exported_at: DateTime<Utc>,
+    pub exported_at: Timestamp,
     pub app_version: String,
     pub settings: SystemSettings,
     pub zones: Vec<ZoneConfig>,
     pub programs: Vec<Program>,
 }
 
+/// Persisted standby (paused) and rain-delay state so reboots never unexpectedly resume watering.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PersistedRuntimeState {
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub rain_delay_until: Option<Timestamp>,
+}
+
+/// Summary of the next upcoming scheduled program run (for Dashboard & MQTT).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NextScheduledRun {
+    pub program_id: u32,
+    pub program_name: String,
+    pub date: Date,
+    pub weekday: String,
+    pub start_time_local: String,
+    pub duration_secs: u32,
+    pub skipped: bool,
+    pub skip_reason: Option<String>,
+    pub zones: Vec<ZoneId>,
+}
+
 /// Live snapshot of the controller exposed via REST, WebSocket, and MQTT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerSnapshot {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub version: String,
     pub dry_run: bool,
     pub paused: bool,
-    pub rain_delay_until: Option<DateTime<Utc>>,
+    pub rain_delay_until: Option<Timestamp>,
     #[serde(default)]
     pub blackout_active: bool,
     pub active_zones: Vec<ZoneId>,
@@ -554,6 +583,10 @@ pub struct ControllerSnapshot {
     #[serde(default = "default_water_scale_pct")]
     pub manual_water_scale_pct: u16,
     pub weather_decision: WeatherDecision,
+    #[serde(default)]
+    pub past_rain_48h_mm: f64,
+    #[serde(default)]
+    pub next_scheduled_run: Option<NextScheduledRun>,
     #[serde(default)]
     pub rain_sensor_enabled: bool,
     pub rain_sensor_active: bool,
@@ -584,10 +617,12 @@ pub struct ScheduledRunPreview {
 /// One calendar day in the 7-day weather-adjusted schedule preview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DayPreview {
-    pub date: NaiveDate,
+    pub date: Date,
     pub weekday: String,
     pub eto_mm: Option<f64>,
     pub rain_mm: Option<f64>,
+    #[serde(default)]
+    pub past_rain_48h_mm: Option<f64>,
     pub temp_max_c: Option<f64>,
     pub temp_min_c: Option<f64>,
     pub wind_max_kph: Option<f64>,
@@ -598,8 +633,6 @@ pub struct DayPreview {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
 
     #[test]
@@ -620,8 +653,8 @@ mod tests {
             use_system_timezone: false,
             ..SystemSettings::default()
         };
-        let summer = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
-        let winter = Utc.with_ymd_and_hms(2026, 7, 15, 0, 0, 0).unwrap();
+        let summer: Timestamp = "2026-11-29T00:00:00Z".parse().unwrap();
+        let winter: Timestamp = "2026-07-15T00:00:00Z".parse().unwrap();
         assert_eq!(settings.effective_tz_offset_mins_at(summer), 660); // AEDT UTC+11
         assert_eq!(settings.effective_tz_offset_mins_at(winter), 600); // AEST UTC+10
     }

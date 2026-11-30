@@ -21,6 +21,7 @@
   };
 
   let quickRunMins = $state(5);
+  let walkTestMins = $state(2);
   let manualScale = $state(100);
   let showRunOnce = $state(false);
   let runOnceMins = $state<Record<number, number>>({});
@@ -28,6 +29,16 @@
   let simSoil = $state(false);
   let simFlow = $state(0);
   let actionError = $state<string | null>(null);
+
+  function formatWeatherDecision(d: ControllerSnapshot['weather_decision']): string {
+    if (d.type === 'run_scaled') return 'ETo scaled';
+    if (d.type === 'skip_recent_rain') {
+      return `Skipped: previous rain (${(d.past_rain_mm_tenths / 10).toFixed(1)} mm / 48h)`;
+    }
+    if (d.type === 'skip_pre_rain') return 'Skipped: pre-rain forecast';
+    if (d.type === 'skip_freeze') return 'Skipped: freeze guard';
+    return 'Skipped: high wind guard';
+  }
 
   $effect(() => {
     manualScale = snapshot.manual_water_scale_pct ?? 100;
@@ -100,6 +111,33 @@
     </div>
   {/if}
 
+  {#if snapshot.next_scheduled_run}
+    {@const next = snapshot.next_scheduled_run}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs {next.skipped
+        ? 'border-amber-500/40 bg-amber-950/30 text-amber-100'
+        : 'border-emerald-500/30 bg-emerald-950/20 text-emerald-100'}"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span
+          class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide {next.skipped
+            ? 'bg-amber-500/20 text-amber-300'
+            : 'bg-emerald-500/20 text-emerald-300'}"
+        >
+          {next.skipped ? 'Next Run Skipped' : 'Next Scheduled Run'}
+        </span>
+        <span class="font-semibold">{next.program_name}</span>
+        <span class="text-slate-300">
+          · {next.weekday} {next.date.slice(5)} at <span class="font-mono">{next.start_time_local}</span>
+          ({formatDuration(next.duration_secs)} · Z{next.zones.join(', Z')})
+        </span>
+      </div>
+      {#if next.skipped && next.skip_reason}
+        <span class="font-medium text-amber-300">{next.skip_reason}</span>
+      {/if}
+    </div>
+  {/if}
+
   <!-- Telemetry Summary Strip -->
   <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -113,10 +151,27 @@
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
       <p class="text-xs uppercase tracking-wider text-slate-400">
         Weather ETo Scale
-        <HelpTip text="Today's automatic watering percentage computed from Open-Meteo FAO-56 evapotranspiration (ETo) and active weather guards (pre-rain, freeze, wind, heatwave)." />
+        <HelpTip text="Today's automatic watering percentage computed from Open-Meteo FAO-56 evapotranspiration (ETo), past 48h rainfall credit, and active weather guards (pre-rain, freeze, wind, heatwave)." />
       </p>
-      <p class="mt-1 text-2xl font-bold text-sky-400">{snapshot.weather_scale_pct}%</p>
-      <p class="mt-1 text-xs text-slate-400">{snapshot.weather_decision.type.replaceAll('_', ' ')}</p>
+      <p
+        class="mt-1 text-2xl font-bold {snapshot.weather_decision.type === 'run_scaled'
+          ? 'text-sky-400'
+          : 'text-amber-400'}"
+      >
+        {snapshot.weather_scale_pct}%
+      </p>
+      <p
+        class="mt-1 text-xs {snapshot.weather_decision.type === 'skip_recent_rain'
+          ? 'font-medium text-amber-300'
+          : 'text-slate-400'}"
+      >
+        {formatWeatherDecision(snapshot.weather_decision)}
+      </p>
+      {#if snapshot.past_rain_48h_mm > 0 && snapshot.weather_decision.type !== 'skip_recent_rain'}
+        <p class="mt-0.5 text-[11px] text-slate-500">
+          Past 48h rain: {snapshot.past_rain_48h_mm.toFixed(1)} mm
+        </p>
+      {/if}
     </div>
 
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -181,9 +236,12 @@
               apiFetch(snapshot.paused ? '/api/queue/resume' : '/api/queue/pause', { method: 'POST' })
             )
           }
-          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700"
+          class="rounded-lg border px-3 py-1.5 text-xs font-medium {snapshot.paused
+            ? 'border-amber-500/60 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
+            : 'border-slate-700 bg-slate-800 hover:bg-slate-700'}"
+          title="Standby / Pause persists across reboots"
         >
-          {snapshot.paused ? 'Resume Queue' : 'Pause Queue'}
+          {snapshot.paused ? 'Resume Standby' : 'Standby / Pause'}
         </button>
         <button
           onclick={() => runAction(() => apiFetch('/api/queue/skip', { method: 'POST' }))}
@@ -200,6 +258,31 @@
         >
           {showRunOnce ? 'Close Run-Once' : 'Run-Once Sequence'}
         </button>
+        <div class="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-xs">
+          <button
+            onclick={() =>
+              runAction(() =>
+                apiFetch('/api/queue/walk-test', {
+                  method: 'POST',
+                  body: JSON.stringify({ duration_secs: walkTestMins * 60 }),
+                })
+              )
+            }
+            class="font-medium text-emerald-300 hover:text-emerald-200"
+            title="Queue every enabled standard zone in sequence for head inspection"
+          >
+            Walk-Test All
+          </button>
+          <select
+            bind:value={walkTestMins}
+            aria-label="Walk-test minutes per zone"
+            class="rounded border border-slate-700 bg-slate-950 px-1 py-0.5 text-[11px] text-slate-200"
+          >
+            {#each [1, 2, 3, 5] as m}
+              <option value={m}>{m}m</option>
+            {/each}
+          </select>
+        </div>
         <div class="ml-1 flex items-center gap-1.5 text-xs text-slate-400">
           <span>
             Rain Delay

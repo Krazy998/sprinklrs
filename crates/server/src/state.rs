@@ -3,8 +3,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use sprinklrs_core::model::{ControllerSnapshot, ZoneId};
+use jiff::Timestamp;
+use sprinklrs_core::model::{ControllerSnapshot, PersistedRuntimeState, ZoneId};
 use sprinklrs_core::scheduler::IrrigationEngine;
 use sprinklrs_core::storage::Store;
 use sprinklrs_core::weather::WeatherSnapshot;
@@ -54,7 +54,7 @@ impl AppState {
             .map(|drv| drv.active_zones())
             .unwrap_or_default();
         let engine = self.engine.lock().expect("engine mutex poisoned");
-        engine.snapshot(Utc::now(), self.dry_run, active_zones)
+        engine.snapshot(Timestamp::now(), self.dry_run, active_zones)
     }
 
     pub fn broadcast_snapshot(&self) {
@@ -65,6 +65,21 @@ impl AppState {
     pub fn record_event(&self, level: &str, category: &str, message: impl AsRef<str>) {
         if let Ok(store) = self.store.lock() {
             let _ = store.append_event(level, category, message.as_ref());
+        }
+    }
+
+    /// Persists paused (Standby) and rain_delay_until to SQLite so reboots never lose them.
+    pub fn persist_runtime_state(&self) {
+        let rt = self
+            .engine
+            .lock()
+            .map(|e| PersistedRuntimeState {
+                paused: e.is_paused(),
+                rain_delay_until: e.rain_delay_until(),
+            })
+            .unwrap_or_default();
+        if let Ok(store) = self.store.lock() {
+            let _ = store.save_runtime_state(&rt);
         }
     }
 
@@ -82,7 +97,7 @@ impl AppState {
     pub fn emergency_all_off(&self) {
         let logs = {
             let mut engine = self.engine.lock().expect("engine mutex poisoned");
-            engine.emergency_stop_all(Utc::now())
+            engine.emergency_stop_all(Timestamp::now())
         };
         if let Ok(mut drv) = self.driver.lock() {
             if let Err(err) = drv.emergency_all_off() {
