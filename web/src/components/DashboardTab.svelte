@@ -85,6 +85,15 @@
   function queueItemFor(zoneId: number) {
     return snapshot.queue.find((q) => q.zone_id === zoneId);
   }
+
+  let standardZones = $derived(zones.filter((z) => z.enabled && z.role === 'standard'));
+  let auxiliaryValves = $derived(zones.filter((z) => z.enabled && z.role !== 'standard'));
+  let activeStandardZones = $derived(
+    snapshot.active_zones.filter((id) => {
+      const z = zones.find((item) => item.id === id);
+      return !z || z.role === 'standard';
+    })
+  );
 </script>
 
 <div class="space-y-6">
@@ -143,9 +152,32 @@
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
       <p class="text-xs uppercase tracking-wider text-slate-400">Active Valves</p>
       <p class="mt-1 text-2xl font-bold text-emerald-400">
-        {snapshot.active_zones.length === 0 ? 'Idle' : snapshot.active_zones.map((z) => `Z${z}`).join(', ')}
+        {#if activeStandardZones.length > 0}
+          {activeStandardZones.map((z) => `Z${z}`).join(', ')}
+        {:else if snapshot.active_zones.length > 0}
+          Pre-open
+        {:else}
+          Idle
+        {/if}
       </p>
       <p class="mt-1 text-xs text-slate-400">{snapshot.queue.length} queued</p>
+      {#if auxiliaryValves.length > 0}
+        <div class="mt-2 flex flex-wrap gap-1.5">
+          {#each auxiliaryValves as aux (aux.id)}
+            {@const auxOpen = snapshot.active_zones.includes(aux.id)}
+            {@const isPump = aux.role === 'pump_start'}
+            <span
+              class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium {auxOpen
+                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                : 'bg-slate-800/90 text-slate-400'}"
+              title="{aux.name} (Station Z{aux.id}) — controlled automatically whenever a zone runs"
+            >
+              <span class="h-1.5 w-1.5 rounded-full {auxOpen ? 'bg-emerald-400' : 'bg-slate-500'}"></span>
+              {isPump ? 'Pump' : 'Master'} Z{aux.id}: {auxOpen ? (isPump ? 'ON' : 'OPEN') : isPump ? 'Off' : 'Closed'}
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
 
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
@@ -400,14 +432,14 @@
     {/if}
   </section>
 
-  <!-- Zones Grid (only enabled zones) -->
-  {#if zones.filter((z) => z.enabled).length === 0}
+  <!-- Zones Grid (enabled irrigation zones; Master Valve & Pump Start are shown in Active Valves above) -->
+  {#if standardZones.length === 0}
     <section class="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
-      No zones are currently enabled. Enable zones in the <strong>Settings</strong> tab.
+      No standard irrigation zones are currently enabled. Enable zones in the <strong>Settings</strong> tab.
     </section>
   {:else}
     <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      {#each zones.filter((z) => z.enabled) as z (z.id)}
+      {#each standardZones as z (z.id)}
       {@const active = snapshot.active_zones.includes(z.id)}
       {@const qItem = queueItemFor(z.id)}
       {@const cat = CATEGORY_META[z.category ?? 'lawn'] ?? CATEGORY_META.lawn}
@@ -436,11 +468,7 @@
               {/if}
             </div>
           </div>
-          {#if z.role !== 'standard'}
-            <span class="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
-              {z.role === 'master_valve' ? 'Master' : 'Pump'}
-            </span>
-          {:else if active}
+          {#if active}
             <span class="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
               OPEN
             </span>
@@ -470,33 +498,31 @@
           </div>
         {/if}
 
-        {#if z.role === 'standard'}
-          <div class="mt-4 flex gap-2">
-            {#if active || qItem}
-              <button
-                onclick={() => runAction(() => apiFetch(`/api/zones/${z.id}/stop`, { method: 'POST' }))}
-                class="flex-1 rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
-              >
-                Stop
-              </button>
-            {:else}
-              <button
-                disabled={!z.enabled}
-                onclick={() =>
-                  runAction(() =>
-                    apiFetch(`/api/zones/${z.id}/run`, {
-                      method: 'POST',
-                      body: JSON.stringify({ duration_secs: quickRunMins * 60 }),
-                    })
-                  )
-                }
-                class="flex-1 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30 disabled:opacity-40"
-              >
-                Run {quickRunMins}m
-              </button>
-            {/if}
-          </div>
-        {/if}
+        <div class="mt-4 flex gap-2">
+          {#if active || qItem}
+            <button
+              onclick={() => runAction(() => apiFetch(`/api/zones/${z.id}/stop`, { method: 'POST' }))}
+              class="flex-1 rounded-lg bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-300 ring-1 ring-rose-500/40 hover:bg-rose-500/30"
+            >
+              Stop
+            </button>
+          {:else}
+            <button
+              disabled={!z.enabled}
+              onclick={() =>
+                runAction(() =>
+                  apiFetch(`/api/zones/${z.id}/run`, {
+                    method: 'POST',
+                    body: JSON.stringify({ duration_secs: quickRunMins * 60 }),
+                  })
+                )
+              }
+              class="flex-1 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-xs font-semibold text-emerald-300 ring-1 ring-emerald-500/40 hover:bg-emerald-500/30 disabled:opacity-40"
+            >
+              Run {quickRunMins}m
+            </button>
+          {/if}
+        </div>
       </div>
     {/each}
     </section>
