@@ -1658,23 +1658,58 @@ async fn get_system_info(
 // ---- Signed Auto-Updater ----
 
 #[derive(Serialize)]
+struct ReleaseSummary {
+    version: String,
+    title: String,
+    published_at: Option<String>,
+    notes: String,
+    html_url: String,
+}
+
+#[derive(Serialize)]
 struct UpdaterStatusResp {
     current_version: &'static str,
+    latest_version: Option<String>,
+    latest_release: Option<ReleaseSummary>,
+    rollback_available: bool,
+    rollback_version: Option<String>,
     repo: &'static str,
     token_configured: bool,
     state: UpdateState,
+}
+
+async fn build_updater_status(state: &Arc<AppState>) -> UpdaterStatusResp {
+    let latest_rel = state.latest_release.read().await.clone();
+    let latest_version = latest_rel.as_ref().map(|r| r.tag_name.clone());
+    let latest_release = latest_rel.map(|r| ReleaseSummary {
+        version: r.tag_name,
+        title: r.name,
+        published_at: r.published_at,
+        notes: r.notes,
+        html_url: r.html_url,
+    });
+    let (rollback_available, rollback_version) = std::env::current_exe()
+        .ok()
+        .map(|p| sprinklrs_updater::swap::rollback_info(&p))
+        .unwrap_or((false, None));
+
+    UpdaterStatusResp {
+        current_version: env!("CARGO_PKG_VERSION"),
+        latest_version,
+        latest_release,
+        rollback_available,
+        rollback_version,
+        repo: sprinklrs_updater::GITHUB_REPO,
+        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
+        state: state.update_state.read().await.clone(),
+    }
 }
 
 async fn get_updater(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> Json<UpdaterStatusResp> {
-    Json(UpdaterStatusResp {
-        current_version: env!("CARGO_PKG_VERSION"),
-        repo: sprinklrs_updater::GITHUB_REPO,
-        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
-        state: state.update_state.read().await.clone(),
-    })
+    Json(build_updater_status(&state).await)
 }
 
 pub async fn perform_update_check(state: &Arc<AppState>) -> UpdateState {
@@ -1684,18 +1719,19 @@ pub async fn perform_update_check(state: &Arc<AppState>) -> UpdateState {
 
     let next = match fetch_latest_release(&cfg).await {
         Ok(rel) => {
-            if is_newer_version(&current, &rel.tag_name) {
-                let st = UpdateState::Available {
+            let newer = is_newer_version(&current, &rel.tag_name);
+            let st = if newer {
+                UpdateState::Available {
                     current,
                     latest: rel.tag_name.clone(),
                     html_url: rel.html_url.clone(),
-                };
-                *state.latest_release.write().await = Some(rel);
-                st
+                }
             } else {
-                *state.latest_release.write().await = None;
                 UpdateState::UpToDate { current }
-            }
+            };
+            // Always cache the latest release metadata so the UI can display release notes.
+            *state.latest_release.write().await = Some(rel);
+            st
         }
         Err(err) => {
             warn!(%err, "GitHub release check failed");
@@ -1713,9 +1749,14 @@ pub async fn perform_update_install(state: &Arc<AppState>) -> UpdateState {
     let release = state.latest_release.read().await.clone();
     let Some(rel) = release else {
         return UpdateState::Failed {
-            reason: "no available release cached; run check first".into(),
+            reason: "no available release cached; check for updates first".into(),
         };
     };
+    if !is_newer_version(env!("CARGO_PKG_VERSION"), &rel.tag_name) {
+        return UpdateState::UpToDate {
+            current: env!("CARGO_PKG_VERSION").to_string(),
+        };
+    }
 
     *state.update_state.write().await = UpdateState::Downloading {
         version: rel.tag_name.clone(),
@@ -1762,26 +1803,16 @@ async fn check_updater(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> Json<UpdaterStatusResp> {
-    let st = perform_update_check(&state).await;
-    Json(UpdaterStatusResp {
-        current_version: env!("CARGO_PKG_VERSION"),
-        repo: sprinklrs_updater::GITHUB_REPO,
-        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
-        state: st,
-    })
+    let _ = perform_update_check(&state).await;
+    Json(build_updater_status(&state).await)
 }
 
 async fn install_updater(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> Json<UpdaterStatusResp> {
-    let st = perform_update_install(&state).await;
-    Json(UpdaterStatusResp {
-        current_version: env!("CARGO_PKG_VERSION"),
-        repo: sprinklrs_updater::GITHUB_REPO,
-        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
-        state: st,
-    })
+    let _ = perform_update_install(&state).await;
+    Json(build_updater_status(&state).await)
 }
 
 async fn rollback_updater(
@@ -1795,19 +1826,17 @@ async fn rollback_updater(
         .unwrap_or(1);
     let current_bin = std::env::current_exe()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    sprinklrs_updater::swap::rollback_binary(&current_bin, active_count)
+    let restored_ver = sprinklrs_updater::swap::rollback_binary(&current_bin, active_count)
         .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
 
+    let label = restored_ver.unwrap_or_else(|| "previous version".to_string());
     let st = UpdateState::ReadyToRestart {
-        version: "previous-backup".into(),
+        version: label.clone(),
     };
-    *state.update_state.write().await = st.clone();
-    Ok(Json(UpdaterStatusResp {
-        current_version: env!("CARGO_PKG_VERSION"),
-        repo: sprinklrs_updater::GITHUB_REPO,
-        token_configured: state.github_token.as_deref().is_some_and(|t| !t.is_empty()),
-        state: st,
-    }))
+    *state.update_state.write().await = st;
+    state.record_event("warn", "system", format!("Rolled back binary to {label}"));
+    let _ = state.schedule_systemd_restart("launch rolled-back binary");
+    Ok(Json(build_updater_status(&state).await))
 }
 
 // ---- Dry-Run Sensor Simulation ----
@@ -2173,6 +2202,29 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let events: Vec<EventLogEntry> = serde_json::from_str(&ev_body).unwrap();
         assert!(!events.is_empty());
+
+        // 12. Updater status exposes latest release notes & rollback metadata
+        *state.latest_release.write().await = Some(sprinklrs_updater::ReleaseInfo {
+            tag_name: "v9.9.9".into(),
+            name: "sprinklrs v9.9.9".into(),
+            published_at: Some("2026-11-30T00:00:00Z".into()),
+            html_url: "https://github.com/Krazy998/sprinklrs/releases/tag/v9.9.9".into(),
+            notes: "### New Features\n- Redesigned Software Updates UX".into(),
+            binary_asset_api_url: "https://api.github.com/assets/1".into(),
+            sha256_asset_api_url: "https://api.github.com/assets/2".into(),
+            sig_asset_api_url: "https://api.github.com/assets/3".into(),
+        });
+        let (st, _, upd_body) =
+            send_json(&app, Method::GET, "/api/updater", Some(&cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let upd: serde_json::Value = serde_json::from_str(&upd_body).unwrap();
+        assert_eq!(upd["latest_version"], "v9.9.9");
+        assert_eq!(upd["latest_release"]["title"], "sprinklrs v9.9.9");
+        assert!(upd["latest_release"]["notes"]
+            .as_str()
+            .unwrap()
+            .contains("Redesigned Software Updates UX"));
+        assert!(upd["rollback_available"].is_boolean());
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

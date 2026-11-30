@@ -324,8 +324,20 @@ export interface SystemInfoResponse {
   gpio: GpioDiagnostics;
 }
 
+export interface ReleaseSummary {
+  version: string;
+  title: string;
+  published_at: string | null;
+  notes: string;
+  html_url: string;
+}
+
 export interface UpdaterStatus {
   current_version: string;
+  latest_version: string | null;
+  latest_release: ReleaseSummary | null;
+  rollback_available: boolean;
+  rollback_version: string | null;
   repo: string;
   token_configured: boolean;
   state:

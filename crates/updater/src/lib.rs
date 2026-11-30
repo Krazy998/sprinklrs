@@ -42,6 +42,8 @@ impl Default for UpdaterConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseInfo {
     pub tag_name: String,
+    pub name: String,
+    pub published_at: Option<String>,
     pub html_url: String,
     pub notes: String,
     pub binary_asset_api_url: String,
