@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch, connectStatusSocket } from './lib/api';
+  import { applyTheme, getStoredTheme, type Theme } from './lib/theme';
   import type {
     AnalyticsSummary,
     AuthStatus,
@@ -20,12 +21,19 @@
   import AnalyticsTab from './components/AnalyticsTab.svelte';
   import SettingsTab from './components/SettingsTab.svelte';
   import SystemTab from './components/SystemTab.svelte';
+  import ThemeToggle from './components/ThemeToggle.svelte';
 
   type Tab = 'dashboard' | 'programs' | 'preview' | 'analytics' | 'settings' | 'system';
 
+  let theme = $state<Theme>(getStoredTheme());
   let auth = $state<AuthStatus | null>(null);
   let activeTab = $state<Tab>('dashboard');
   let wsConnected = $state(false);
+
+  function setTheme(next: Theme) {
+    theme = next;
+    applyTheme(next);
+  }
 
   let snapshot = $state<ControllerSnapshot | null>(null);
   let zones = $state<ZoneConfig[]>([]);
@@ -117,6 +125,7 @@
   }
 
   onMount(() => {
+    applyTheme(theme);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
@@ -136,7 +145,7 @@
     Connecting to sprinklrs...
   </div>
 {:else if !auth.authenticated}
-  <AuthGate setupRequired={auth.setup_required} {onAuthenticated} />
+  <AuthGate setupRequired={auth.setup_required} {onAuthenticated} {theme} onThemeChange={setTheme} />
 {:else}
   <div class="mx-auto max-w-7xl px-4 py-6">
     <header class="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
@@ -161,7 +170,8 @@
         {/if}
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <ThemeToggle {theme} onChange={setTheme} />
         <button
           onclick={emergencyStop}
           class="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-bold tracking-wide text-white shadow hover:bg-rose-500"

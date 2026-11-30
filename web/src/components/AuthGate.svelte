@@ -1,13 +1,17 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
+  import type { Theme } from '../lib/theme';
   import type { AuthStatus } from '../lib/types';
+  import ThemeToggle from './ThemeToggle.svelte';
 
   interface Props {
     setupRequired: boolean;
     onAuthenticated: (status: AuthStatus) => void;
+    theme: Theme;
+    onThemeChange: (theme: Theme) => void;
   }
 
-  let { setupRequired, onAuthenticated }: Props = $props();
+  let { setupRequired, onAuthenticated, theme, onThemeChange }: Props = $props();
 
   let username = $state('admin');
   let password = $state('');
@@ -38,7 +42,10 @@
   }
 </script>
 
-<div class="flex min-h-screen items-center justify-center px-4">
+<div class="relative flex min-h-screen items-center justify-center px-4">
+  <div class="absolute top-4 right-4">
+    <ThemeToggle {theme} onChange={onThemeChange} />
+  </div>
   <form
     onsubmit={submit}
     class="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 p-8 shadow-2xl"
