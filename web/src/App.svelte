@@ -6,6 +6,7 @@
     AuthStatus,
     ControllerSnapshot,
     DayPreview,
+    EventLogEntry,
     Program,
     SystemInfoResponse,
     SystemSettings,
@@ -34,12 +35,13 @@
   let analyticsDays = $state(14);
   let settings = $state<SystemSettings | null>(null);
   let systemInfo = $state<SystemInfoResponse | null>(null);
+  let events = $state<EventLogEntry[]>([]);
   let updater = $state<UpdaterStatus | null>(null);
 
   let disconnectWs: (() => void) | null = null;
 
   async function loadAllData() {
-    const [s, z, p, pr, an, cfg, sys, up] = await Promise.all([
+    const [s, z, p, pr, an, cfg, sys, ev, up] = await Promise.all([
       apiFetch<ControllerSnapshot>('/api/status'),
       apiFetch<ZoneConfig[]>('/api/zones'),
       apiFetch<Program[]>('/api/programs'),
@@ -47,6 +49,7 @@
       apiFetch<AnalyticsSummary>(`/api/analytics?days=${analyticsDays}`),
       apiFetch<SystemSettings>('/api/settings'),
       apiFetch<SystemInfoResponse>('/api/system'),
+      apiFetch<EventLogEntry[]>('/api/events?limit=150'),
       apiFetch<UpdaterStatus>('/api/updater'),
     ]);
     snapshot = s;
@@ -56,15 +59,18 @@
     analytics = an;
     settings = cfg;
     systemInfo = sys;
+    events = ev;
     updater = up;
   }
 
   async function refreshSystemInfo() {
-    const [sys, up] = await Promise.all([
+    const [sys, ev, up] = await Promise.all([
       apiFetch<SystemInfoResponse>('/api/system'),
+      apiFetch<EventLogEntry[]>('/api/events?limit=150'),
       apiFetch<UpdaterStatus>('/api/updater'),
     ]);
     systemInfo = sys;
+    events = ev;
     updater = up;
   }
 
@@ -198,11 +204,17 @@
     {:else if activeTab === 'preview'}
       <PreviewTab {preview} onRefresh={loadAllData} />
     {:else if activeTab === 'analytics'}
-      <AnalyticsTab {analytics} days={analyticsDays} onChangeDays={changeAnalyticsDays} />
+      <AnalyticsTab
+        {analytics}
+        days={analyticsDays}
+        {settings}
+        onChangeDays={changeAnalyticsDays}
+        onRefresh={loadAllData}
+      />
     {:else if activeTab === 'settings' && settings}
       <SettingsTab {zones} {settings} {systemInfo} onRefresh={loadAllData} />
     {:else if activeTab === 'system'}
-      <SystemTab {systemInfo} {updater} onRefresh={refreshSystemInfo} />
+      <SystemTab {systemInfo} {events} {updater} onRefresh={refreshSystemInfo} />
     {/if}
   </div>
 {/if}

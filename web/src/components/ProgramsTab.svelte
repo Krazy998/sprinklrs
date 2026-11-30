@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
-  import type { Program, ZoneConfig } from '../lib/types';
+  import type { Program, StartTrigger, ZoneConfig } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
@@ -13,6 +13,13 @@
 
   const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
+  interface ExtraStartDraft {
+    type: 'fixed_time' | 'sunrise_offset' | 'sunset_offset';
+    hour: number;
+    minute: number;
+    offset_minutes: number;
+  }
+
   let editingId = $state<number | null>(null);
   let editingEnabled = $state(true);
   let name = $state('Morning Lawn');
@@ -24,12 +31,31 @@
   let hour = $state(6);
   let minute = $state(0);
   let solarOffset = $state(-15);
+  let extraStarts = $state<ExtraStartDraft[]>([]);
+  let enableRepeat = $state(false);
+  let repeatCount = $state(2);
+  let repeatIntervalMins = $state(180);
   let enableCycleSoak = $state(false);
   let cycleMins = $state(10);
   let soakMins = $state(15);
   let useWeather = $state(true);
   let stepDurations = $state<Record<number, number>>({ 1: 10 });
   let error = $state<string | null>(null);
+
+  function formatStartTrigger(st: StartTrigger): string {
+    if (st.type === 'fixed_time') {
+      return `${String(st.hour).padStart(2, '0')}:${String(st.minute).padStart(2, '0')}`;
+    }
+    return `${st.type.replace('_offset', '')} (${st.offset_minutes >= 0 ? '+' : ''}${st.offset_minutes}m)`;
+  }
+
+  function addExtraStart() {
+    extraStarts = [...extraStarts, { type: 'fixed_time', hour: 17, minute: 0, offset_minutes: 0 }];
+  }
+
+  function removeExtraStart(idx: number) {
+    extraStarts = extraStarts.filter((_, i) => i !== idx);
+  }
 
   function resetForm() {
     editingId = null;
@@ -43,6 +69,10 @@
     hour = 6;
     minute = 0;
     solarOffset = -15;
+    extraStarts = [];
+    enableRepeat = false;
+    repeatCount = 2;
+    repeatIntervalMins = 180;
     enableCycleSoak = false;
     cycleMins = 10;
     soakMins = 15;
@@ -71,6 +101,20 @@
       minute = p.start.minute;
     } else {
       solarOffset = p.start.offset_minutes;
+    }
+
+    extraStarts = (p.extra_starts ?? []).map((st) =>
+      st.type === 'fixed_time'
+        ? { type: 'fixed_time', hour: st.hour, minute: st.minute, offset_minutes: 0 }
+        : { type: st.type, hour: 17, minute: 0, offset_minutes: st.offset_minutes }
+    );
+
+    if (p.repeat && p.repeat.count > 0) {
+      enableRepeat = true;
+      repeatCount = p.repeat.count;
+      repeatIntervalMins = p.repeat.interval_minutes;
+    } else {
+      enableRepeat = false;
     }
 
     if (p.cycle_soak) {
@@ -117,12 +161,22 @@
         ? { type: 'fixed_time', hour, minute }
         : { type: startType, offset_minutes: solarOffset };
 
+    const extra_starts: StartTrigger[] = extraStarts.map((es) =>
+      es.type === 'fixed_time'
+        ? { type: 'fixed_time', hour: es.hour, minute: es.minute }
+        : { type: es.type, offset_minutes: es.offset_minutes }
+    );
+
     const payload = {
       id: editingId ?? 0,
       name,
       enabled: editingId !== null ? editingEnabled : true,
       cadence,
       start,
+      extra_starts,
+      repeat: enableRepeat
+        ? { count: Math.max(1, repeatCount), interval_minutes: Math.max(5, repeatIntervalMins) }
+        : null,
       cycle_soak: enableCycleSoak
         ? { cycle_secs: cycleMins * 60, soak_secs: soakMins * 60 }
         : null,
@@ -193,9 +247,13 @@
             <div>
               <h3 class="font-semibold text-slate-100">{p.name}</h3>
               <p class="text-xs text-slate-400">
-                {p.cadence.type} · {p.start.type === 'fixed_time'
-                  ? `${String(p.start.hour).padStart(2, '0')}:${String(p.start.minute).padStart(2, '0')}`
-                  : `${p.start.type.replace('_offset', '')} (${p.start.offset_minutes >= 0 ? '+' : ''}${p.start.offset_minutes}m)`}
+                {p.cadence.type} · {formatStartTrigger(p.start)}
+                {(p.extra_starts ?? []).length > 0
+                  ? ` + ${(p.extra_starts ?? []).map(formatStartTrigger).join(', ')}`
+                  : ''}
+                {p.repeat && p.repeat.count > 0
+                  ? ` · Repeat ×${p.repeat.count} every ${p.repeat.interval_minutes}m`
+                  : ''}
                 {p.cycle_soak ? ` · Cycle ${p.cycle_soak.cycle_secs / 60}m / Soak ${p.cycle_soak.soak_secs / 60}m` : ''}
                 {p.use_weather ? ' · ETo Scaled' : ''}
               </p>
@@ -340,6 +398,71 @@
           <input type="number" min={-180} max={180} bind:value={solarOffset} class="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1.5" />
         </label>
       {/if}
+
+      <!-- Additional Start Times -->
+      <div class="space-y-1.5 pt-1">
+        <div class="flex items-center justify-between">
+          <span class="text-slate-400">
+            Additional Start Times
+            <HelpTip text="Optional extra times this program should run on the same scheduled day (for example, morning + late afternoon)." />
+          </span>
+          <button
+            type="button"
+            onclick={addExtraStart}
+            class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-sky-300 hover:bg-slate-700"
+          >
+            + Add Start
+          </button>
+        </div>
+        {#each extraStarts as es, idx}
+          <div class="flex flex-wrap items-center gap-1.5 rounded border border-slate-800 bg-slate-950 p-2">
+            <select
+              bind:value={es.type}
+              class="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs"
+            >
+              <option value="fixed_time">Fixed</option>
+              <option value="sunrise_offset">Sunrise</option>
+              <option value="sunset_offset">Sunset</option>
+            </select>
+            {#if es.type === 'fixed_time'}
+              <input type="number" min={0} max={23} bind:value={es.hour} aria-label="Extra start hour" class="w-14 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-center" />
+              <span class="text-slate-500">:</span>
+              <input type="number" min={0} max={59} bind:value={es.minute} aria-label="Extra start minute" class="w-14 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-center" />
+            {:else}
+              <input type="number" min={-180} max={180} bind:value={es.offset_minutes} aria-label="Extra solar offset minutes" class="w-20 rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-center" />
+              <span class="text-slate-500">min</span>
+            {/if}
+            <button
+              type="button"
+              onclick={() => removeExtraStart(idx)}
+              class="ml-auto text-[11px] text-rose-400 hover:underline"
+            >
+              Remove
+            </button>
+          </div>
+        {/each}
+      </div>
+
+      <!-- Intra-day Repeat -->
+      <div class="space-y-1.5 pt-1">
+        <label class="flex items-center gap-2">
+          <input type="checkbox" bind:checked={enableRepeat} />
+          <span>Repeat Throughout Day (Germination / Syringe)</span>
+          <HelpTip text="Automatically repeats this program N additional times on the same day separated by the chosen interval (e.g. 3 repeats every 180 min keeps newly seeded grass damp all day)." />
+        </label>
+        {#if enableRepeat}
+          <div class="grid grid-cols-2 gap-2">
+            <label>
+              <span class="text-slate-400">Extra Repeats</span>
+              <input type="number" min={1} max={12} bind:value={repeatCount} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1" />
+            </label>
+            <label>
+              <span class="text-slate-400">Every (min)</span>
+              <input type="number" min={15} max={720} step={15} bind:value={repeatIntervalMins} class="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1" />
+            </label>
+          </div>
+        {/if}
+      </div>
     </div>
 
     <div class="space-y-2 text-xs">

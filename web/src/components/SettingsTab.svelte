@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch } from '../lib/api';
   import type {
+    BlackoutWindow,
     MqttSettings,
     SensorSettings,
     SystemInfoResponse,
@@ -113,6 +114,14 @@
     flow_pulses_per_liter: 450,
     leak_threshold_lpm: 0.5,
     burst_threshold_lpm: 60,
+    flow_anomaly_tolerance_pct: 35,
+  });
+  let draftBlackout = $state<BlackoutWindow>({
+    enabled: false,
+    start_hour: 10,
+    start_minute: 0,
+    end_hour: 16,
+    end_minute: 0,
   });
   let draftTls = $state<TlsSettings>({
     enabled: false,
@@ -129,6 +138,17 @@
     draftBoards = settings.num_boards || 1;
     draftWeather = structuredClone($state.snapshot(settings.weather));
     draftTimezone = settings.timezone ?? '';
+    draftBlackout = structuredClone(
+      $state.snapshot(
+        settings.blackout ?? {
+          enabled: false,
+          start_hour: 10,
+          start_minute: 0,
+          end_hour: 16,
+          end_minute: 0,
+        }
+      )
+    );
     draftMqtt = structuredClone($state.snapshot(settings.mqtt));
     draftSensors = structuredClone($state.snapshot(settings.sensors));
     draftTls = structuredClone(
@@ -177,7 +197,39 @@
   let passwordBusy = $state(false);
   let passwordNotice = $state<string | null>(null);
   let passwordError = $state<string | null>(null);
+  let backupNotice = $state<string | null>(null);
+  let backupBusy = $state(false);
   let errorNotice = $state<string | null>(null);
+
+  interface RestoreResp {
+    zones_restored: number;
+    programs_restored: number;
+    num_boards: number;
+  }
+
+  async function onRestoreBackupFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    errorNotice = null;
+    backupNotice = null;
+    backupBusy = true;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiFetch<RestoreResp>('/api/config/restore', {
+        method: 'POST',
+        body: JSON.stringify(parsed),
+      });
+      backupNotice = `Restored ${res.zones_restored} zones, ${res.programs_restored} programs (${res.num_boards} board${res.num_boards === 1 ? '' : 's'})`;
+      onRefresh();
+    } catch (err) {
+      errorNotice = err instanceof Error ? err.message : 'Failed to restore backup file';
+    } finally {
+      backupBusy = false;
+      input.value = '';
+    }
+  }
 
   async function saveBoards(numBoards: number) {
     errorNotice = null;
@@ -218,9 +270,10 @@
         body: JSON.stringify({
           timezone: draftTimezone ? draftTimezone : null,
           weather: draftWeather,
+          blackout: draftBlackout,
         }),
       });
-      weatherNotice = 'Saved weather & timezone settings';
+      weatherNotice = 'Saved weather, timezone & blackout settings';
       onRefresh();
     } catch (e) {
       errorNotice = e instanceof Error ? e.message : 'Failed to save weather settings';
@@ -398,6 +451,10 @@
               <HelpTip text="Standard: normal irrigation solenoid. Master Valve: opens automatically whenever any standard zone runs. Pump Start: energizes a pump relay while watering." />
             </th>
             <th class="py-2">
+              Category
+              <HelpTip text="Visual zone tag shown on the Dashboard (Lawn, Drip, Garden, Veggies, Trees, Other)." />
+            </th>
+            <th class="py-2">
               Group
               <HelpTip text="Concurrency group (0–15). Zones in the same group run one at a time (sequentially). Zones in different groups can run simultaneously (concurrently) if your water supply has enough pressure." />
             </th>
@@ -406,10 +463,22 @@
               <HelpTip text="Hard per-zone safety cutoff in seconds. Independent of schedules, the controller forcibly shuts off this valve if it ever runs continuously past this limit — preventing flooded yards or stuck-on runs. Example: 3600 = 1 hour." />
             </th>
             <th class="py-2">
+              Expected L/min
+              <HelpTip text="Optional normal flow rate for this zone when the pulse flow meter is enabled. If flow stays outside ±tolerance% for 10s (after a 15s startup window), a low-flow (clog/dead solenoid) or high-flow (broken head) anomaly is flagged. Leave blank to disable." />
+            </th>
+            <th class="py-2">
               Master On/Off (s)
               <HelpTip text="Lead/lag timing for the Master Valve or Pump Start. Negative On (e.g. -5) opens the master valve 5s BEFORE this zone. Negative Off (e.g. -5) closes the master valve 5s BEFORE this zone finishes to relieve line pressure; positive Off keeps it open after." />
             </th>
-            <th class="py-2">
+            <th class="py-2 text-center">
+              No Wx
+              <HelpTip text="Ignore Weather: keeps this zone at 100% regardless of Open-Meteo ETo scaling (great for greenhouses or covered patios)." />
+            </th>
+            <th class="py-2 text-center">
+              No Rain
+              <HelpTip text="Ignore Rain/Soil Sensor: lets this zone run even when the physical rain or soil moisture sensor is wet." />
+            </th>
+            <th class="py-2 text-center">
               Enabled
               <HelpTip text="Uncheck to hide unused stations from the Dashboard and block any manual or scheduled watering on that output." />
             </th>
@@ -418,12 +487,12 @@
         <tbody class="divide-y divide-slate-800/70">
           {#each draftZones as z (z.id)}
             <tr>
-              <td class="py-2 font-mono text-slate-300">Z{z.id}</td>
+              <td class="py-2 pr-2 font-mono text-slate-300">Z{z.id}</td>
               <td class="py-2 pr-2">
                 <input
                   type="text"
                   bind:value={z.name}
-                  class="w-40 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  class="w-36 rounded border border-slate-700 bg-slate-950 px-2 py-1"
                 />
               </td>
               <td class="py-2 pr-2">
@@ -437,12 +506,25 @@
                 </select>
               </td>
               <td class="py-2 pr-2">
+                <select
+                  bind:value={z.category}
+                  class="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                >
+                  <option value="lawn">🌿 Lawn</option>
+                  <option value="drip">💧 Drip</option>
+                  <option value="garden">🌺 Garden</option>
+                  <option value="veggies">🥕 Veggies</option>
+                  <option value="trees">🌳 Trees</option>
+                  <option value="other">🚿 Other</option>
+                </select>
+              </td>
+              <td class="py-2 pr-2">
                 <input
                   type="number"
                   min={0}
                   max={15}
                   bind:value={z.group_id}
-                  class="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  class="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1"
                 />
               </td>
               <td class="py-2 pr-2">
@@ -451,7 +533,24 @@
                   min={60}
                   max={14400}
                   bind:value={z.max_runtime_secs}
-                  class="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                  class="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1"
+                />
+              </td>
+              <td class="py-2 pr-2">
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step="0.5"
+                  placeholder="Off"
+                  value={z.expected_flow_lpm ?? ''}
+                  oninput={(e) => {
+                    const raw = (e.currentTarget as HTMLInputElement).value.trim();
+                    const parsed = Number(raw);
+                    z.expected_flow_lpm = raw === '' || !Number.isFinite(parsed) || parsed <= 0 ? null : parsed;
+                  }}
+                  aria-label="Expected flow L/min"
+                  class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
                 />
               </td>
               <td class="py-2 pr-2">
@@ -462,7 +561,7 @@
                     max={120}
                     bind:value={z.master_on_offset_secs}
                     aria-label="Master valve on offset seconds"
-                    class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
+                    class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
                   />
                   <span class="text-slate-500">/</span>
                   <input
@@ -471,12 +570,18 @@
                     max={120}
                     bind:value={z.master_off_offset_secs}
                     aria-label="Master valve off offset seconds"
-                    class="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
+                    class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-1"
                   />
                 </div>
               </td>
-              <td class="py-2">
-                <input type="checkbox" bind:checked={z.enabled} />
+              <td class="py-2 text-center">
+                <input type="checkbox" bind:checked={z.ignore_weather} aria-label="Ignore weather" />
+              </td>
+              <td class="py-2 text-center">
+                <input type="checkbox" bind:checked={z.ignore_rain_sensor} aria-label="Ignore rain sensor" />
+              </td>
+              <td class="py-2 text-center">
+                <input type="checkbox" bind:checked={z.enabled} aria-label="Enable zone" />
               </td>
             </tr>
           {/each}
@@ -589,6 +694,35 @@
               {/each}
             </select>
           </label>
+        </div>
+
+        <!-- Watering Blackout Window -->
+        <div class="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+          <label class="flex items-center gap-2 font-medium text-slate-200">
+            <input type="checkbox" bind:checked={draftBlackout.enabled} />
+            <span>Watering Blackout Window (Council Restrictions)</span>
+            <HelpTip text="Blocks scheduled programs from starting during this local time window (for example 10:00–16:00 daytime watering restrictions). Supports both daytime and overnight windows. Manual quick-runs still work." />
+          </label>
+          {#if draftBlackout.enabled}
+            <div class="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <span class="text-slate-400">From (HH:MM)</span>
+                <div class="mt-1 flex items-center gap-1">
+                  <input type="number" min={0} max={23} bind:value={draftBlackout.start_hour} aria-label="Blackout start hour" class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center" />
+                  <span class="text-slate-500">:</span>
+                  <input type="number" min={0} max={59} bind:value={draftBlackout.start_minute} aria-label="Blackout start minute" class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center" />
+                </div>
+              </div>
+              <div>
+                <span class="text-slate-400">Until (HH:MM)</span>
+                <div class="mt-1 flex items-center gap-1">
+                  <input type="number" min={0} max={23} bind:value={draftBlackout.end_hour} aria-label="Blackout end hour" class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center" />
+                  <span class="text-slate-500">:</span>
+                  <input type="number" min={0} max={59} bind:value={draftBlackout.end_minute} aria-label="Blackout end minute" class="w-16 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-center" />
+                </div>
+              </div>
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -957,6 +1091,20 @@
               class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
             />
           </label>
+          <label class="col-span-2">
+            <span class="text-slate-400">
+              Zone Anomaly Tolerance (±%)
+              <HelpTip text="Allowed ±% deviation from each zone's configured Expected L/min (set in the Zones table above) before raising a low-flow or high-flow anomaly alarm." />
+            </span>
+            <input
+              type="number"
+              min={5}
+              max={90}
+              step={5}
+              bind:value={draftSensors.flow_anomaly_tolerance_pct}
+              class="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2 py-1.5"
+            />
+          </label>
         </div>
       </div>
     </div>
@@ -1217,5 +1365,44 @@
         </button>
       </div>
     </form>
+  </section>
+
+  <!-- Config Backup & Restore (JSON) -->
+  <section class="rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h2 class="text-base font-semibold">Configuration Backup & Restore</h2>
+        <p class="text-xs text-slate-400">
+          Export all zones, programs, weather, MQTT, sensor, and TLS settings to a portable JSON file (admin credentials are never exported). Restoring stops any running valves and applies everything live.
+        </p>
+        {#if backupNotice}
+          <p class="mt-2 inline-block rounded bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300">
+            {backupNotice}
+          </p>
+        {/if}
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5">
+        <a
+          href="/api/config/backup"
+          download="sprinklrs-backup.json"
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 font-semibold text-sky-300 hover:bg-slate-700"
+        >
+          Download Backup (.json)
+        </a>
+        <label
+          class="cursor-pointer rounded-lg bg-emerald-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-emerald-400 {backupBusy
+            ? 'pointer-events-none opacity-50'
+            : ''}"
+        >
+          {backupBusy ? 'Restoring...' : 'Restore from Backup (.json)'}
+          <input
+            type="file"
+            accept=".json,application/json"
+            onchange={onRestoreBackupFile}
+            class="hidden"
+          />
+        </label>
+      </div>
+    </div>
   </section>
 </div>

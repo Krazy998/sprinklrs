@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
-  import type { ControllerSnapshot, ZoneConfig } from '../lib/types';
+  import type { ControllerSnapshot, ZoneCategory, ZoneConfig } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
@@ -11,11 +11,55 @@
 
   let { snapshot, zones, onRefresh }: Props = $props();
 
+  const CATEGORY_META: Record<ZoneCategory, { label: string; icon: string; cls: string }> = {
+    lawn: { label: 'Lawn', icon: '🌿', cls: 'bg-emerald-500/15 text-emerald-300' },
+    drip: { label: 'Drip', icon: '💧', cls: 'bg-cyan-500/15 text-cyan-300' },
+    garden: { label: 'Garden', icon: '🌺', cls: 'bg-pink-500/15 text-pink-300' },
+    veggies: { label: 'Veggies', icon: '🥕', cls: 'bg-amber-500/15 text-amber-300' },
+    trees: { label: 'Trees', icon: '🌳', cls: 'bg-lime-500/15 text-lime-300' },
+    other: { label: 'Other', icon: '🚿', cls: 'bg-slate-800 text-slate-300' },
+  };
+
   let quickRunMins = $state(5);
+  let manualScale = $state(100);
+  let showRunOnce = $state(false);
+  let runOnceMins = $state<Record<number, number>>({});
   let simRain = $state(false);
   let simSoil = $state(false);
   let simFlow = $state(0);
   let actionError = $state<string | null>(null);
+
+  $effect(() => {
+    manualScale = snapshot.manual_water_scale_pct ?? 100;
+  });
+
+  async function applyWaterScale(pct: number) {
+    manualScale = pct;
+    await runAction(() =>
+      apiFetch('/api/settings/water-scale', {
+        method: 'PUT',
+        body: JSON.stringify({ scale_pct: pct }),
+      })
+    );
+  }
+
+  async function submitRunOnce() {
+    const steps = Object.entries(runOnceMins)
+      .filter(([, mins]) => mins > 0)
+      .map(([zid, mins]) => ({ zone_id: Number(zid), duration_secs: Math.round(mins * 60) }));
+    if (steps.length === 0) {
+      actionError = 'Enter duration > 0 minutes for at least one zone in the run-once sequence';
+      return;
+    }
+    await runAction(async () => {
+      await apiFetch('/api/queue/run-once', {
+        method: 'POST',
+        body: JSON.stringify({ steps }),
+      });
+      runOnceMins = {};
+      showRunOnce = false;
+    });
+  }
 
   async function runAction(fn: () => Promise<unknown>) {
     actionError = null;
@@ -104,70 +148,173 @@
 
     <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
       <p class="text-xs uppercase tracking-wider text-slate-400">Controller State</p>
-      <p class="mt-1 text-2xl font-bold {snapshot.paused ? 'text-amber-400' : 'text-slate-100'}">
-        {snapshot.paused ? 'Paused' : snapshot.rain_delay_until ? 'Rain Delay' : 'Running'}
+      <p
+        class="mt-1 text-2xl font-bold {snapshot.paused || snapshot.blackout_active
+          ? 'text-amber-400'
+          : 'text-slate-100'}"
+      >
+        {snapshot.paused
+          ? 'Paused'
+          : snapshot.rain_delay_until
+            ? 'Rain Delay'
+            : snapshot.blackout_active
+              ? 'Blackout'
+              : 'Running'}
       </p>
       <p class="mt-1 text-xs text-slate-400">
-        {snapshot.rain_delay_until ? `Until ${new Date(snapshot.rain_delay_until).toLocaleString()}` : 'Ready'}
+        {snapshot.rain_delay_until
+          ? `Until ${new Date(snapshot.rain_delay_until).toLocaleString()}`
+          : snapshot.blackout_active
+            ? 'Scheduled starts blocked (manual OK)'
+            : 'Ready'}
       </p>
     </div>
   </section>
 
-  <!-- Quick Queue & Rain Delay Bar -->
-  <section class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-    <div class="flex flex-wrap items-center gap-2">
-      <button
-        onclick={() =>
-          runAction(() =>
-            apiFetch(snapshot.paused ? '/api/queue/resume' : '/api/queue/pause', { method: 'POST' })
-          )
-        }
-        class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700"
-      >
-        {snapshot.paused ? 'Resume Queue' : 'Pause Queue'}
-      </button>
-      <button
-        onclick={() => runAction(() => apiFetch('/api/queue/skip', { method: 'POST' }))}
-        disabled={snapshot.queue.length === 0}
-        class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700 disabled:opacity-40"
-      >
-        Skip Current
-      </button>
-      <div class="ml-2 flex items-center gap-1.5 text-xs text-slate-400">
-        <span>
-          Rain Delay
-          <HelpTip text="Temporarily inhibits all scheduled programs for the selected duration. Manual quick-runs from the Dashboard still work." />
-          :
-        </span>
-        {#each [0, 24, 48, 72] as hrs}
-          <button
-            onclick={() =>
-              runAction(() =>
-                apiFetch('/api/queue/rain-delay', {
-                  method: 'POST',
-                  body: JSON.stringify({ hours: hrs }),
-                })
-              )
-            }
-            class="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs hover:border-sky-500 hover:text-sky-300"
-          >
-            {hrs === 0 ? 'Off' : `${hrs}h`}
-          </button>
-        {/each}
+  <!-- Quick Queue, Water Scale & Rain Delay Bar -->
+  <section class="space-y-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          onclick={() =>
+            runAction(() =>
+              apiFetch(snapshot.paused ? '/api/queue/resume' : '/api/queue/pause', { method: 'POST' })
+            )
+          }
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700"
+        >
+          {snapshot.paused ? 'Resume Queue' : 'Pause Queue'}
+        </button>
+        <button
+          onclick={() => runAction(() => apiFetch('/api/queue/skip', { method: 'POST' }))}
+          disabled={snapshot.queue.length === 0}
+          class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium hover:bg-slate-700 disabled:opacity-40"
+        >
+          Skip Current
+        </button>
+        <button
+          onclick={() => (showRunOnce = !showRunOnce)}
+          class="rounded-lg border px-3 py-1.5 text-xs font-medium transition {showRunOnce
+            ? 'border-sky-500/60 bg-sky-500/20 text-sky-200'
+            : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'}"
+        >
+          {showRunOnce ? 'Close Run-Once' : 'Run-Once Sequence'}
+        </button>
+        <div class="ml-1 flex items-center gap-1.5 text-xs text-slate-400">
+          <span>
+            Rain Delay
+            <HelpTip text="Temporarily inhibits all scheduled programs for the selected duration. Manual quick-runs from the Dashboard still work." />
+            :
+          </span>
+          {#each [0, 24, 48, 72] as hrs}
+            <button
+              onclick={() =>
+                runAction(() =>
+                  apiFetch('/api/queue/rain-delay', {
+                    method: 'POST',
+                    body: JSON.stringify({ hours: hrs }),
+                  })
+                )
+              }
+              class="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs hover:border-sky-500 hover:text-sky-300"
+            >
+              {hrs === 0 ? 'Off' : `${hrs}h`}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-4 text-xs">
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400">
+            Water Scale
+            <HelpTip text="Global seasonal/manual watering multiplier (10%–200%). Multiplies on top of Open-Meteo ETo when weather is enabled, or acts as a direct seasonal slider when weather is disabled." />
+            :
+          </span>
+          <input
+            type="range"
+            min={10}
+            max={200}
+            step={5}
+            bind:value={manualScale}
+            onchange={() => applyWaterScale(manualScale)}
+            class="w-24 accent-emerald-400"
+          />
+          <span class="w-10 font-mono font-semibold {manualScale === 100 ? 'text-slate-200' : 'text-emerald-300'}">
+            {manualScale}%
+          </span>
+          {#if manualScale !== 100}
+            <button
+              onclick={() => applyWaterScale(100)}
+              class="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-emerald-500"
+            >
+              Reset
+            </button>
+          {/if}
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <span class="text-slate-400">Quick-run:</span>
+          <input
+            type="number"
+            min={1}
+            max={120}
+            bind:value={quickRunMins}
+            class="w-16 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-center text-xs"
+          />
+          <span class="text-slate-400">min</span>
+        </div>
       </div>
     </div>
 
-    <div class="flex items-center gap-2 text-xs">
-      <span class="text-slate-400">Quick-run:</span>
-      <input
-        type="number"
-        min={1}
-        max={120}
-        bind:value={quickRunMins}
-        class="w-16 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-center text-xs"
-      />
-      <span class="text-slate-400">min</span>
-    </div>
+    {#if showRunOnce}
+      <div class="space-y-3 rounded-lg border border-sky-500/30 bg-slate-950/70 p-4 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="font-semibold text-sky-300">Manual Run-Once Sequence</h3>
+            <p class="text-[11px] text-slate-400">
+              Enter minutes for any zones you want to queue once in sequence without creating a saved program.
+            </p>
+          </div>
+          <div class="flex gap-2">
+            <button
+              type="button"
+              onclick={() => (runOnceMins = {})}
+              class="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onclick={submitRunOnce}
+              class="rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+            >
+              Start Sequence
+            </button>
+          </div>
+        </div>
+        <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {#each zones.filter((z) => z.enabled && z.role === 'standard') as z (z.id)}
+            <label class="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/80 px-2.5 py-1.5">
+              <span class="truncate text-slate-200">Z{z.id} · {z.name}</span>
+              <div class="flex items-center gap-1">
+                <input
+                  type="number"
+                  min={0}
+                  max={180}
+                  value={runOnceMins[z.id] ?? 0}
+                  oninput={(e) => {
+                    runOnceMins[z.id] = Number((e.currentTarget as HTMLInputElement).value);
+                  }}
+                  class="w-14 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right"
+                />
+                <span class="text-slate-500">m</span>
+              </div>
+            </label>
+          {/each}
+        </div>
+      </div>
+    {/if}
   </section>
 
   <!-- Zones Grid (only enabled zones) -->
@@ -180,6 +327,7 @@
       {#each zones.filter((z) => z.enabled) as z (z.id)}
       {@const active = snapshot.active_zones.includes(z.id)}
       {@const qItem = queueItemFor(z.id)}
+      {@const cat = CATEGORY_META[z.category ?? 'lawn'] ?? CATEGORY_META.lawn}
       <div
         class="rounded-xl border p-4 transition {active
           ? 'border-emerald-500/70 bg-emerald-950/30 shadow-lg shadow-emerald-950/40'
@@ -189,6 +337,21 @@
           <div>
             <p class="text-xs font-medium text-slate-400">Zone {z.id} · Group {z.group_id}</p>
             <h3 class="font-semibold text-slate-100">{z.name}</h3>
+            <div class="mt-1 flex flex-wrap items-center gap-1">
+              <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {cat.cls}">
+                {cat.icon} {cat.label}
+              </span>
+              {#if z.ignore_weather}
+                <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400" title="Ignores weather ETo scaling & skips">
+                  Fixed
+                </span>
+              {/if}
+              {#if z.ignore_rain_sensor}
+                <span class="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400" title="Ignores physical rain/soil sensor">
+                  No Rain Sensor
+                </span>
+              {/if}
+            </div>
           </div>
           {#if z.role !== 'standard'}
             <span class="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-medium text-indigo-300">

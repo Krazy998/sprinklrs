@@ -12,8 +12,9 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use sprinklrs_core::model::{
-    AnalyticsSummary, ControllerSnapshot, DayPreview, MqttSettings, Program, SensorSettings,
-    SystemSettings, TlsMode, TlsSettings, ZoneConfig, ZoneId,
+    AnalyticsSummary, BlackoutWindow, ConfigBackup, ControllerSnapshot, DayPreview, EventLogEntry,
+    MqttSettings, Program, ProgramStep, SensorSettings, SystemSettings, TlsMode, TlsSettings,
+    ZoneConfig, ZoneId,
 };
 use sprinklrs_core::scheduler::preview_7_days;
 use sprinklrs_core::weather::{fetch_open_meteo, WeatherPolicy, WeatherSnapshot};
@@ -73,6 +74,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/queue/pause", post(pause_queue))
         .route("/api/queue/resume", post(resume_queue))
         .route("/api/queue/skip", post(skip_queue))
+        .route("/api/queue/run-once", post(run_once_queue))
         .route("/api/queue/emergency-stop", post(emergency_stop))
         .route("/api/queue/rain-delay", post(set_rain_delay))
         .route("/api/queue/clear-alarms", post(clear_alarms))
@@ -81,6 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/weather", get(get_weather))
         .route("/api/weather/refresh", post(refresh_weather))
         .route("/api/analytics", get(get_analytics))
+        .route("/api/analytics/export.csv", get(export_analytics_csv))
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/boards", put(update_boards_settings))
         .route("/api/settings/weather", put(update_weather_settings))
@@ -88,8 +91,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/settings/sensors", put(update_sensor_settings))
         .route("/api/settings/tls", put(update_tls_settings))
         .route("/api/settings/tls/cert", get(download_tls_cert))
-        // System diagnostics & GPIO inspector
+        .route("/api/settings/water-scale", put(update_water_scale))
+        .route("/api/settings/tariff", put(update_water_tariff))
+        // Config backup & restore
+        .route("/api/config/backup", get(download_config_backup))
+        .route("/api/config/restore", post(restore_config_backup))
+        // System diagnostics, GPIO inspector & live activity log
         .route("/api/system", get(get_system_info))
+        .route("/api/events", get(list_events))
         // Updater
         .route("/api/updater", get(get_updater))
         .route("/api/updater/check", post(check_updater))
@@ -702,10 +711,44 @@ async fn skip_queue(
     Json(state.current_snapshot())
 }
 
+#[derive(Deserialize)]
+struct RunOnceReq {
+    steps: Vec<ProgramStep>,
+}
+
+async fn run_once_queue(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RunOnceReq>,
+) -> ApiResult<ControllerSnapshot> {
+    let added = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .enqueue_run_once(&req.steps);
+    if added == 0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "provide at least one enabled standard zone with duration > 0",
+        ));
+    }
+    state.record_event(
+        "info",
+        "manual",
+        format!(
+            "Queued custom run-once sequence ({added} zone{})",
+            if added == 1 { "" } else { "s" }
+        ),
+    );
+    state.broadcast_snapshot();
+    Ok(Json(state.current_snapshot()))
+}
+
 async fn emergency_stop(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> Json<ControllerSnapshot> {
+    state.record_event("warn", "safety", "Emergency ALL-OFF triggered by user");
     state.emergency_all_off();
     Json(state.current_snapshot())
 }
@@ -728,6 +771,15 @@ async fn set_rain_delay(
         };
         eng.set_rain_delay(until);
     }
+    if req.hours > 0 {
+        state.record_event(
+            "info",
+            "schedule",
+            format!("Rain delay set for {} hour(s)", req.hours.min(720)),
+        );
+    } else {
+        state.record_event("info", "schedule", "Rain delay cleared");
+    }
     state.broadcast_snapshot();
     Json(state.current_snapshot())
 }
@@ -739,6 +791,7 @@ async fn clear_alarms(
     if let Ok(mut eng) = state.engine.lock() {
         eng.clear_safety_alarms();
     }
+    state.record_event("info", "safety", "Safety alarms acknowledged and cleared");
     state.broadcast_snapshot();
     Json(state.current_snapshot())
 }
@@ -778,6 +831,8 @@ async fn schedule_preview(
         &programs,
         tz_offset,
         &settings.weather,
+        &settings.blackout,
+        settings.manual_water_scale_pct,
         &forecasts,
     );
     Ok(Json(days))
@@ -794,15 +849,16 @@ async fn refresh_weather(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<WeatherSnapshot> {
-    let policy = state
-        .engine
-        .lock()
-        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
-        .settings()
-        .weather
-        .clone();
+    let (policy, tz) = {
+        let eng = state
+            .engine
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?;
+        let s = eng.settings();
+        (s.weather.clone(), s.timezone.clone())
+    };
 
-    let snap = fetch_open_meteo(&policy)
+    let snap = fetch_open_meteo(&policy, tz.as_deref())
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
@@ -810,6 +866,14 @@ async fn refresh_weather(
     if let Ok(store) = state.store.lock() {
         let _ = store.save_weather_cache(&snap);
     }
+    state.record_event(
+        "info",
+        "weather",
+        format!(
+            "Refreshed Open-Meteo forecast (today scale {}%)",
+            snap.today_decision.scale_pct()
+        ),
+    );
     state.broadcast_snapshot();
     Ok(Json(snap))
 }
@@ -825,13 +889,88 @@ async fn get_analytics(
     Query(q): Query<AnalyticsQuery>,
 ) -> ApiResult<AnalyticsSummary> {
     let days = q.days.unwrap_or(14).clamp(1, 365);
-    let summary = state
-        .store
-        .lock()
-        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
-        .analytics_summary(days)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let summary = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .analytics_summary(days, &settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    };
     Ok(Json(summary))
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+async fn export_analytics_csv(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<AnalyticsQuery>,
+) -> Result<(HeaderMap, String), (StatusCode, Json<ErrorBody>)> {
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let (runs, settings) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let runs = store
+            .list_run_logs_since(days)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (runs, settings)
+    };
+
+    let mut csv = String::from(
+        "id,started_local,ended_local,zone_id,zone_name,duration_secs,duration_mins,flow_liters,estimated_cost,source\n",
+    );
+    for r in runs {
+        let start_off = settings.effective_tz_offset_mins_at(r.started_at);
+        let end_off = settings.effective_tz_offset_mins_at(r.ended_at);
+        let started_local = (r.started_at + chrono::Duration::minutes(start_off as i64))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let ended_local = (r.ended_at + chrono::Duration::minutes(end_off as i64))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let dur_mins = (r.duration_secs as f64) / 60.0;
+        let est_cost = (r.flow_liters / 1000.0) * settings.water_cost_per_kl.max(0.0);
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{:.2},{:.2},{:.4},{}\n",
+            r.id,
+            started_local,
+            ended_local,
+            r.zone_id.0,
+            csv_escape(&r.zone_name),
+            r.duration_secs,
+            dur_mins,
+            r.flow_liters,
+            est_cost,
+            csv_escape(&r.source),
+        ));
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    let disp = format!("attachment; filename=\"sprinklrs-history-{days}d.csv\"");
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        headers.insert(CONTENT_DISPOSITION, hv);
+    }
+    Ok((headers, csv))
 }
 
 async fn get_settings(
@@ -951,6 +1090,8 @@ struct WeatherSettingsUpdate {
     #[serde(default)]
     timezone: Option<String>,
     weather: WeatherPolicy,
+    #[serde(default)]
+    blackout: Option<BlackoutWindow>,
 }
 
 async fn update_weather_settings(
@@ -972,6 +1113,9 @@ async fn update_weather_settings(
         settings.use_system_timezone = validated_tz.is_none();
         settings.timezone = validated_tz;
         settings.weather = req.weather;
+        if let Some(blackout) = req.blackout {
+            settings.blackout = blackout;
+        }
         store
             .save_settings(&settings)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -980,6 +1124,11 @@ async fn update_weather_settings(
     if let Ok(mut eng) = state.engine.lock() {
         eng.set_settings(updated.clone());
     }
+    state.record_event(
+        "info",
+        "settings",
+        "Updated weather, timezone & blackout settings",
+    );
     state.broadcast_snapshot();
     Ok(Json(updated))
 }
@@ -1193,7 +1342,253 @@ async fn download_tls_cert(
     Ok((headers, cert_pem))
 }
 
-// ---- System Diagnostics & GPIO Inspector ----
+#[derive(Deserialize)]
+struct WaterScaleReq {
+    scale_pct: u16,
+}
+
+async fn update_water_scale(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WaterScaleReq>,
+) -> ApiResult<SystemSettings> {
+    let clamped = req.scale_pct.clamp(10, 200);
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.manual_water_scale_pct = clamped;
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
+    }
+    state.record_event(
+        "info",
+        "schedule",
+        format!("Updated global manual water scale to {clamped}%"),
+    );
+    state.broadcast_snapshot();
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct WaterTariffReq {
+    water_cost_per_kl: f64,
+    #[serde(default)]
+    currency_symbol: Option<String>,
+}
+
+async fn update_water_tariff(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WaterTariffReq>,
+) -> ApiResult<SystemSettings> {
+    if !req.water_cost_per_kl.is_finite() || req.water_cost_per_kl < 0.0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "water tariff must be >= 0",
+        ));
+    }
+    let updated = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let mut settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings.water_cost_per_kl = req.water_cost_per_kl;
+        if let Some(sym) = req.currency_symbol {
+            let trimmed = sym.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 6 {
+                settings.currency_symbol = trimmed.to_string();
+            }
+        }
+        store
+            .save_settings(&settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        settings
+    };
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(updated.clone());
+    }
+    Ok(Json(updated))
+}
+
+// ---- Config Backup & Restore ----
+
+async fn download_config_backup(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+) -> Result<(HeaderMap, String), (StatusCode, Json<ErrorBody>)> {
+    let total = state.total_zones();
+    let backup = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        let settings = store
+            .load_settings()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let zones = store
+            .list_zones_up_to(total)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let programs = store
+            .list_programs()
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        ConfigBackup {
+            format_version: 1,
+            exported_at: Utc::now(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            settings,
+            zones,
+            programs,
+        }
+    };
+
+    let json = serde_json::to_string_pretty(&backup)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let date_tag = Utc::now().format("%Y-%m-%d");
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Ok(hv) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"sprinklrs-backup-{date_tag}.json\""
+    )) {
+        headers.insert(CONTENT_DISPOSITION, hv);
+    }
+    Ok((headers, json))
+}
+
+#[derive(Serialize)]
+struct RestoreBackupResp {
+    zones_restored: usize,
+    programs_restored: usize,
+    num_boards: usize,
+}
+
+async fn restore_config_backup(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(mut backup): Json<ConfigBackup>,
+) -> ApiResult<RestoreBackupResp> {
+    if backup.format_version != 1 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unsupported backup format_version {}",
+                backup.format_version
+            ),
+        ));
+    }
+    if backup.zones.is_empty() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "backup file contains no zones",
+        ));
+    }
+
+    backup.settings.num_boards = backup.settings.num_boards.clamp(1, 9);
+    backup.settings.manual_water_scale_pct = backup.settings.manual_water_scale_pct.clamp(10, 200);
+    if !backup.settings.sensors.flow_pulses_per_liter.is_finite()
+        || backup.settings.sensors.flow_pulses_per_liter < 1.0
+    {
+        backup.settings.sensors.flow_pulses_per_liter = 450.0;
+    }
+
+    // Safely de-energize all valves before applying restored configuration
+    state.emergency_all_off();
+
+    let num_boards = backup.settings.num_boards;
+    let total_zones = num_boards * 8;
+    state
+        .driver
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "driver lock"))?
+        .resize_boards(num_boards)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Ok(mut hw) = state.hw_config.lock() {
+        hw.num_boards = num_boards;
+    }
+
+    let (zones, programs) = {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?;
+        store
+            .save_settings(&backup.settings)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        store
+            .upsert_zones_bulk(&backup.zones)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let zones = store
+            .ensure_default_zones(total_zones)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let programs = store
+            .replace_all_programs(&backup.programs)
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        (zones, programs)
+    };
+
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_settings(backup.settings.clone());
+        eng.set_zones(zones.clone());
+        eng.set_programs(programs.clone());
+    }
+    let new_sensors = build_sensor_driver(state.dry_run, &backup.settings.sensors);
+    if let Ok(mut drv) = state.sensors.lock() {
+        *drv = new_sensors;
+    }
+
+    state.record_event(
+        "info",
+        "system",
+        format!(
+            "Restored configuration backup ({} zones, {} programs, {} board{})",
+            zones.len(),
+            programs.len(),
+            num_boards,
+            if num_boards == 1 { "" } else { "s" }
+        ),
+    );
+    state.broadcast_snapshot();
+
+    Ok(Json(RestoreBackupResp {
+        zones_restored: zones.len(),
+        programs_restored: programs.len(),
+        num_boards,
+    }))
+}
+
+// ---- System Diagnostics, GPIO Inspector & Live Event Log ----
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
+}
+
+async fn list_events(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<EventsQuery>,
+) -> ApiResult<Vec<EventLogEntry>> {
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let events = state
+        .store
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "store lock"))?
+        .list_events(limit)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(events))
+}
 
 async fn get_system_info(
     _auth: AuthUser,

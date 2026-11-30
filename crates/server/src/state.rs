@@ -62,6 +62,12 @@ impl AppState {
         let _ = self.ws_tx.send(snap);
     }
 
+    pub fn record_event(&self, level: &str, category: &str, message: impl AsRef<str>) {
+        if let Ok(store) = self.store.lock() {
+            let _ = store.append_event(level, category, message.as_ref());
+        }
+    }
+
     pub fn apply_desired_zones(&self, desired: &[ZoneId]) {
         if let Ok(mut drv) = self.driver.lock() {
             let current = drv.active_zones();

@@ -36,6 +36,43 @@ impl ZoneRole {
     }
 }
 
+/// Visual/botanical category of an irrigation zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneCategory {
+    #[default]
+    Lawn,
+    Drip,
+    Garden,
+    Veggies,
+    Trees,
+    Other,
+}
+
+impl ZoneCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lawn => "lawn",
+            Self::Drip => "drip",
+            Self::Garden => "garden",
+            Self::Veggies => "veggies",
+            Self::Trees => "trees",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "drip" => Self::Drip,
+            "garden" => Self::Garden,
+            "veggies" => Self::Veggies,
+            "trees" => Self::Trees,
+            "other" => Self::Other,
+            _ => Self::Lawn,
+        }
+    }
+}
+
 /// Configuration for a single irrigation zone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoneConfig {
@@ -43,6 +80,8 @@ pub struct ZoneConfig {
     pub name: String,
     pub enabled: bool,
     pub role: ZoneRole,
+    #[serde(default)]
+    pub category: ZoneCategory,
     /// Concurrency group ID: zones in the same group run sequentially; distinct groups may run concurrently.
     pub group_id: u8,
     /// Hard safety fuse: absolute maximum continuous runtime in seconds before forced shutoff.
@@ -56,6 +95,9 @@ pub struct ZoneConfig {
     /// Whether this zone ignores the physical rain/soil sensor.
     #[serde(default)]
     pub ignore_rain_sensor: bool,
+    /// Optional normal expected flow rate (L/min) for per-zone low/high flow anomaly detection.
+    #[serde(default)]
+    pub expected_flow_lpm: Option<f64>,
 }
 
 impl ZoneConfig {
@@ -65,12 +107,14 @@ impl ZoneConfig {
             name: format!("Zone {id}"),
             enabled: true,
             role: ZoneRole::Standard,
+            category: ZoneCategory::Lawn,
             group_id: 0,
             max_runtime_secs: 3600,
             master_on_offset_secs: 0,
             master_off_offset_secs: 0,
             ignore_weather: false,
             ignore_rain_sensor: false,
+            expected_flow_lpm: None,
         }
     }
 }
@@ -115,6 +159,15 @@ pub struct ProgramStep {
     pub duration_secs: u32,
 }
 
+/// Optional intra-day repeat interval for a program (e.g. seed germination / misting cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramRepeat {
+    /// Number of additional runs after the initial start time (e.g. 3 => 4 total runs that day).
+    pub count: u8,
+    /// Minutes between repeated starts (e.g. 180 = every 3 hours).
+    pub interval_minutes: u16,
+}
+
 /// A scheduled irrigation program.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Program {
@@ -123,6 +176,12 @@ pub struct Program {
     pub enabled: bool,
     pub cadence: ScheduleCadence,
     pub start: StartTrigger,
+    /// Optional additional start triggers on the same scheduled day.
+    #[serde(default)]
+    pub extra_starts: Vec<StartTrigger>,
+    /// Optional intra-day repeat schedule applied from `start`.
+    #[serde(default)]
+    pub repeat: Option<ProgramRepeat>,
     pub cycle_soak: Option<CycleSoak>,
     #[serde(default = "default_true")]
     pub use_weather: bool,
@@ -135,6 +194,18 @@ fn default_true() -> bool {
 
 fn default_num_boards() -> usize {
     1
+}
+
+fn default_water_scale_pct() -> u16 {
+    100
+}
+
+fn default_flow_tolerance_pct() -> u8 {
+    35
+}
+
+fn default_currency_symbol() -> String {
+    "$".to_string()
 }
 
 /// MQTT / Home Assistant Auto-Discovery configuration.
@@ -190,6 +261,9 @@ pub struct SensorSettings {
     pub flow_pulses_per_liter: f64,
     pub leak_threshold_lpm: f64,
     pub burst_threshold_lpm: f64,
+    /// Percentage deviation from a zone's `expected_flow_lpm` before raising a low/high flow anomaly.
+    #[serde(default = "default_flow_tolerance_pct")]
+    pub flow_anomaly_tolerance_pct: u8,
 }
 
 impl Default for SensorSettings {
@@ -208,7 +282,60 @@ impl Default for SensorSettings {
             flow_pulses_per_liter: 450.0,
             leak_threshold_lpm: 0.5,
             burst_threshold_lpm: 60.0,
+            flow_anomaly_tolerance_pct: 35,
         }
+    }
+}
+
+/// Local-time watering blackout window (e.g. council daytime water restrictions 10:00–16:00).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlackoutWindow {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub start_minute: u8,
+    pub end_hour: u8,
+    pub end_minute: u8,
+}
+
+impl Default for BlackoutWindow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 10,
+            start_minute: 0,
+            end_hour: 16,
+            end_minute: 0,
+        }
+    }
+}
+
+impl BlackoutWindow {
+    /// Returns true if `minute_of_day` (`0..1440`) falls inside this active blackout window.
+    /// Supports both daytime windows (e.g. `10:00..16:00`) and overnight windows (e.g. `22:00..05:00`).
+    pub fn contains_minute(&self, minute_of_day: u16) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let start = (self.start_hour.min(23) as u16) * 60 + (self.start_minute.min(59) as u16);
+        let end = (self.end_hour.min(23) as u16) * 60 + (self.end_minute.min(59) as u16);
+        if start == end {
+            return false;
+        }
+        if start < end {
+            minute_of_day >= start && minute_of_day < end
+        } else {
+            minute_of_day >= start || minute_of_day < end
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{:02}:{:02}–{:02}:{:02}",
+            self.start_hour.min(23),
+            self.start_minute.min(59),
+            self.end_hour.min(23),
+            self.end_minute.min(59),
+        )
     }
 }
 
@@ -252,6 +379,17 @@ pub struct SystemSettings {
     /// Fallback manual UTC offset in minutes if `use_system_timezone` is false and `timezone` is `None`.
     pub timezone_offset_mins: i32,
     pub default_quick_run_mins: u16,
+    /// Global manual watering scale % (10..=200, default 100). Multiplies with ETo scale when weather is enabled.
+    #[serde(default = "default_water_scale_pct")]
+    pub manual_water_scale_pct: u16,
+    /// Optional local-time watering restriction / blackout window.
+    #[serde(default)]
+    pub blackout: BlackoutWindow,
+    /// Optional water tariff in local currency per kiloliter (1 kL = 1,000 L) for Analytics cost estimation.
+    #[serde(default)]
+    pub water_cost_per_kl: f64,
+    #[serde(default = "default_currency_symbol")]
+    pub currency_symbol: String,
     pub weather: WeatherPolicy,
     pub mqtt: MqttSettings,
     pub sensors: SensorSettings,
@@ -302,6 +440,10 @@ impl Default for SystemSettings {
             use_system_timezone: true,
             timezone_offset_mins: 0,
             default_quick_run_mins: 10,
+            manual_water_scale_pct: 100,
+            blackout: BlackoutWindow::default(),
+            water_cost_per_kl: 0.0,
+            currency_symbol: "$".to_string(),
             weather: WeatherPolicy::default(),
             mqtt: MqttSettings::default(),
             sensors: SensorSettings::default(),
@@ -375,6 +517,27 @@ pub struct QueueItemSnapshot {
     pub source: String,
 }
 
+/// Controller activity / diagnostic event stored in SQLite `event_log`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventLogEntry {
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+/// Full portable JSON backup of controller configuration (excludes admin credentials/sessions).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigBackup {
+    pub format_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub app_version: String,
+    pub settings: SystemSettings,
+    pub zones: Vec<ZoneConfig>,
+    pub programs: Vec<Program>,
+}
+
 /// Live snapshot of the controller exposed via REST, WebSocket, and MQTT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControllerSnapshot {
@@ -383,9 +546,13 @@ pub struct ControllerSnapshot {
     pub dry_run: bool,
     pub paused: bool,
     pub rain_delay_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub blackout_active: bool,
     pub active_zones: Vec<ZoneId>,
     pub queue: Vec<QueueItemSnapshot>,
     pub weather_scale_pct: u16,
+    #[serde(default = "default_water_scale_pct")]
+    pub manual_water_scale_pct: u16,
     pub weather_decision: WeatherDecision,
     #[serde(default)]
     pub rain_sensor_enabled: bool,

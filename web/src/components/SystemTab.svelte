@@ -1,17 +1,29 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
-  import type { SystemInfoResponse, UpdaterStatus } from '../lib/types';
+  import type { EventLogEntry, SystemInfoResponse, UpdaterStatus } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
     systemInfo: SystemInfoResponse | null;
+    events: EventLogEntry[];
     updater: UpdaterStatus | null;
     onRefresh: () => void;
   }
 
-  let { systemInfo, updater, onRefresh }: Props = $props();
+  let { systemInfo, events, updater, onRefresh }: Props = $props();
   let busy = $state(false);
   let notice = $state<string | null>(null);
+  let eventCategory = $state<string>('all');
+
+  let filteredEvents = $derived(
+    eventCategory === 'all' ? events : events.filter((e) => e.category === eventCategory)
+  );
+
+  function levelBadge(level: string): string {
+    if (level === 'error') return 'bg-rose-500/20 text-rose-300';
+    if (level === 'warn') return 'bg-amber-500/20 text-amber-300';
+    return 'bg-sky-500/15 text-sky-300';
+  }
 
   async function updaterAction(path: string, label: string) {
     busy = true;
@@ -289,5 +301,72 @@
         </div>
       </section>
     {/if}
+
+    <!-- Live Controller Activity Log -->
+    <section class="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-semibold text-slate-100">Controller Activity & Event Log</h3>
+          <p class="text-xs text-slate-400">
+            Recent schedule triggers, weather/blackout skips, safety trips, and system changes ({filteredEvents.length} entries)
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <select
+            bind:value={eventCategory}
+            class="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
+          >
+            <option value="all">All Categories</option>
+            <option value="schedule">Schedule</option>
+            <option value="weather">Weather</option>
+            <option value="safety">Safety</option>
+            <option value="manual">Manual</option>
+            <option value="settings">Settings</option>
+            <option value="system">System</option>
+          </select>
+          <button
+            onclick={onRefresh}
+            class="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {#if filteredEvents.length === 0}
+        <p class="py-4 text-center text-slate-500">No events recorded yet.</p>
+      {:else}
+        <div class="max-h-72 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/70">
+          <table class="w-full text-left text-xs">
+            <thead class="sticky top-0 border-b border-slate-800 bg-slate-950 text-slate-400">
+              <tr>
+                <th class="px-3 py-2">Time</th>
+                <th class="px-2 py-2">Level</th>
+                <th class="px-2 py-2">Category</th>
+                <th class="px-3 py-2">Message</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60">
+              {#each filteredEvents as ev (ev.id)}
+                <tr class="hover:bg-slate-900/60">
+                  <td class="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-400">
+                    {new Date(ev.timestamp).toLocaleString()}
+                  </td>
+                  <td class="px-2 py-2">
+                    <span class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase {levelBadge(ev.level)}">
+                      {ev.level}
+                    </span>
+                  </td>
+                  <td class="whitespace-nowrap px-2 py-2 font-mono text-[11px] text-slate-300">
+                    {ev.category}
+                  </td>
+                  <td class="px-3 py-2 text-slate-200">{ev.message}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
   </div>
 {/if}
