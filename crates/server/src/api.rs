@@ -8,8 +8,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sprinklrs_core::model::{
     AnalyticsSummary, BlackoutWindow, ConfigBackup, ControllerSnapshot, DayPreview, EventLogEntry,
@@ -75,6 +75,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/queue/resume", post(resume_queue))
         .route("/api/queue/skip", post(skip_queue))
         .route("/api/queue/run-once", post(run_once_queue))
+        .route("/api/queue/walk-test", post(walk_test_queue))
         .route("/api/queue/emergency-stop", post(emergency_stop))
         .route("/api/queue/rain-delay", post(set_rain_delay))
         .route("/api/queue/clear-alarms", post(clear_alarms))
@@ -205,7 +206,7 @@ async fn auth_setup(
         hash_password(&req.password).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let raw_token = generate_secret_token();
     let tok_hash = hash_token(&raw_token);
-    let expires = Utc::now() + chrono::Duration::days(30);
+    let expires = Timestamp::now() + SignedDuration::from_hours(30 * 24);
 
     {
         let store = state
@@ -265,7 +266,7 @@ async fn auth_login(
 
     let raw_token = generate_secret_token();
     let tok_hash = hash_token(&raw_token);
-    let expires = Utc::now() + chrono::Duration::days(30);
+    let expires = Timestamp::now() + SignedDuration::from_hours(30 * 24);
     {
         let store = state
             .store
@@ -354,7 +355,7 @@ async fn auth_change_password(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let raw_token = generate_secret_token();
     let tok_hash = hash_token(&raw_token);
-    let expires = Utc::now() + chrono::Duration::days(30);
+    let expires = Timestamp::now() + SignedDuration::from_hours(30 * 24);
 
     {
         let store = state
@@ -548,7 +549,7 @@ async fn stop_zone(
         .engine
         .lock()
         .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
-        .stop_zone(ZoneId(id), Utc::now());
+        .stop_zone(ZoneId(id), Timestamp::now());
     if let Ok(store) = state.store.lock() {
         for l in &logs {
             let _ = store.insert_run_log(l);
@@ -677,6 +678,12 @@ async fn pause_queue(
     if let Ok(mut eng) = state.engine.lock() {
         eng.pause();
     }
+    state.persist_runtime_state();
+    state.record_event(
+        "info",
+        "schedule",
+        "Controller entered Standby / Paused mode",
+    );
     state.apply_desired_zones(&[]);
     state.broadcast_snapshot();
     Json(state.current_snapshot())
@@ -689,6 +696,12 @@ async fn resume_queue(
     if let Ok(mut eng) = state.engine.lock() {
         eng.resume();
     }
+    state.persist_runtime_state();
+    state.record_event(
+        "info",
+        "schedule",
+        "Controller resumed from Standby / Paused mode",
+    );
     state.broadcast_snapshot();
     Json(state.current_snapshot())
 }
@@ -701,7 +714,7 @@ async fn skip_queue(
         .engine
         .lock()
         .ok()
-        .and_then(|mut eng| eng.skip_current(Utc::now()));
+        .and_then(|mut eng| eng.skip_current(Timestamp::now()));
     if let Some(l) = log {
         if let Ok(store) = state.store.lock() {
             let _ = store.insert_run_log(&l);
@@ -744,6 +757,38 @@ async fn run_once_queue(
     Ok(Json(state.current_snapshot()))
 }
 
+#[derive(Deserialize)]
+struct WalkTestReq {
+    #[serde(default)]
+    duration_secs: Option<u32>,
+}
+
+async fn walk_test_queue(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WalkTestReq>,
+) -> ApiResult<ControllerSnapshot> {
+    let dur = req.duration_secs.unwrap_or(120).clamp(30, 600);
+    let added = state
+        .engine
+        .lock()
+        .map_err(|_| api_err(StatusCode::INTERNAL_SERVER_ERROR, "engine lock"))?
+        .enqueue_walk_test(dur);
+    if added == 0 {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "no enabled standard zones available for walk-test",
+        ));
+    }
+    state.record_event(
+        "info",
+        "manual",
+        format!("Started zone walk-test ({added} zones × {dur}s each)"),
+    );
+    state.broadcast_snapshot();
+    Ok(Json(state.current_snapshot()))
+}
+
 async fn emergency_stop(
     _auth: AuthUser,
     State(state): State<Arc<AppState>>,
@@ -765,7 +810,7 @@ async fn set_rain_delay(
 ) -> Json<ControllerSnapshot> {
     if let Ok(mut eng) = state.engine.lock() {
         let until = if req.hours > 0 {
-            Some(Utc::now() + chrono::Duration::hours(req.hours.min(720) as i64))
+            Some(Timestamp::now() + SignedDuration::from_hours(req.hours.min(720) as i64))
         } else {
             None
         };
@@ -780,6 +825,7 @@ async fn set_rain_delay(
     } else {
         state.record_event("info", "schedule", "Rain delay cleared");
     }
+    state.persist_runtime_state();
     state.broadcast_snapshot();
     Json(state.current_snapshot())
 }
@@ -821,9 +867,13 @@ async fn schedule_preview(
     };
 
     let weather = state.weather_cache.read().await.clone();
-    let forecasts = weather.map(|w| w.daily).unwrap_or_default();
-    let tz_offset = settings.effective_tz_offset_mins();
-    let local_today = (Utc::now() + chrono::Duration::minutes(tz_offset as i64)).date_naive();
+    let (forecasts, past_rain_48h, yesterday_rain) = match weather {
+        Some(w) => (w.daily, w.past_rain_48h_mm, w.yesterday_rain_mm),
+        None => (Vec::new(), 0.0, 0.0),
+    };
+    let now = Timestamp::now();
+    let tz_offset = settings.effective_tz_offset_mins_at(now);
+    let local_today = settings.local_datetime_at(now).date();
 
     let days = preview_7_days(
         local_today,
@@ -834,6 +884,8 @@ async fn schedule_preview(
         &settings.blackout,
         settings.manual_water_scale_pct,
         &forecasts,
+        past_rain_48h,
+        yesterday_rain,
     );
     Ok(Json(days))
 }
@@ -863,6 +915,9 @@ async fn refresh_weather(
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     *state.weather_cache.write().await = Some(snap.clone());
+    if let Ok(mut eng) = state.engine.lock() {
+        eng.set_weather_snapshot(Some(snap.clone()));
+    }
     if let Ok(store) = state.store.lock() {
         let _ = store.save_weather_cache(&snap);
     }
@@ -936,13 +991,13 @@ async fn export_analytics_csv(
         "id,started_local,ended_local,zone_id,zone_name,duration_secs,duration_mins,flow_liters,estimated_cost,source\n",
     );
     for r in runs {
-        let start_off = settings.effective_tz_offset_mins_at(r.started_at);
-        let end_off = settings.effective_tz_offset_mins_at(r.ended_at);
-        let started_local = (r.started_at + chrono::Duration::minutes(start_off as i64))
-            .format("%Y-%m-%d %H:%M:%S")
+        let started_local = settings
+            .local_datetime_at(r.started_at)
+            .strftime("%Y-%m-%d %H:%M:%S")
             .to_string();
-        let ended_local = (r.ended_at + chrono::Duration::minutes(end_off as i64))
-            .format("%Y-%m-%d %H:%M:%S")
+        let ended_local = settings
+            .local_datetime_at(r.ended_at)
+            .strftime("%Y-%m-%d %H:%M:%S")
             .to_string();
         let dur_mins = (r.duration_secs as f64) / 60.0;
         let est_cost = (r.flow_liters / 1000.0) * settings.water_cost_per_kl.max(0.0);
@@ -1033,7 +1088,7 @@ async fn update_boards_settings(
         if let Ok(mut eng) = state.engine.lock() {
             let old_total = state.total_zones();
             for zid in (total_zones + 1)..=old_total {
-                logs.extend(eng.stop_zone(ZoneId(zid as u16), Utc::now()));
+                logs.extend(eng.stop_zone(ZoneId(zid as u16), Timestamp::now()));
             }
         }
         logs
@@ -1446,7 +1501,7 @@ async fn download_config_backup(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         ConfigBackup {
             format_version: 1,
-            exported_at: Utc::now(),
+            exported_at: Timestamp::now(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             settings,
             zones,
@@ -1456,7 +1511,10 @@ async fn download_config_backup(
 
     let json = serde_json::to_string_pretty(&backup)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let date_tag = Utc::now().format("%Y-%m-%d");
+    let date_tag = jiff::tz::Offset::UTC
+        .to_datetime(Timestamp::now())
+        .date()
+        .to_string();
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(hv) = HeaderValue::from_str(&format!(
@@ -1776,4 +1834,346 @@ async fn simulate_sensors(
         sensors.inject_simulated(req.rain_detected, req.soil_wet, req.flow_rate_lpm);
     }
     Ok(Json(state.current_snapshot()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use sprinklrs_core::model::{ProgramRepeat, ScheduleCadence, StartTrigger, ZoneCategory};
+    use sprinklrs_core::scheduler::IrrigationEngine;
+    use sprinklrs_core::storage::Store;
+    use sprinklrs_hardware::sensors::SimulatedSensors;
+    use sprinklrs_hardware::simulator::DryRunDriver;
+    use sprinklrs_hardware::HardwareConfig;
+    use tokio::sync::{broadcast, RwLock};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn test_app() -> (Router, Arc<AppState>, std::path::PathBuf) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let data_dir = std::env::temp_dir().join(format!(
+            "sprinklrs-api-test-{}-{}",
+            std::process::id(),
+            &generate_secret_token()[..8]
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let store = Store::open_in_memory().unwrap();
+        let hw_config = HardwareConfig::default();
+        let zones = store.ensure_default_zones(hw_config.total_zones()).unwrap();
+        let settings = store.load_settings().unwrap();
+        let driver = DryRunDriver::new(&hw_config);
+        let engine = IrrigationEngine::new(zones, vec![], settings);
+        let (ws_tx, _) = broadcast::channel(32);
+
+        let state = Arc::new(AppState {
+            started_at: Instant::now(),
+            dry_run: true,
+            tls_active: false,
+            data_dir: data_dir.clone(),
+            hw_config: Mutex::new(hw_config),
+            github_token: None,
+            driver: Mutex::new(Box::new(driver)),
+            sensors: Mutex::new(Box::new(SimulatedSensors::new())),
+            last_sensor_readings: Mutex::new(SensorReadings::default()),
+            engine: Mutex::new(engine),
+            store: Mutex::new(store),
+            weather_cache: RwLock::new(None),
+            update_state: RwLock::new(UpdateState::Idle),
+            latest_release: RwLock::new(None),
+            staged_update: RwLock::new(None),
+            ws_tx,
+            mqtt_connected: AtomicBool::new(false),
+            mqtt_last_error: RwLock::new(None),
+        });
+
+        let app = router(Arc::clone(&state));
+        (app, state, data_dir)
+    }
+
+    async fn send_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        cookie: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        let req = if let Some(json) = body {
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    fn extract_cookie(headers: &HeaderMap) -> String {
+        headers
+            .get(SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .expect("Set-Cookie header must be present")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn api_end_to_end_auth_scheduling_persistence_backup_and_csv() {
+        let (app, state, data_dir) = test_app();
+
+        // 1. Public health works; protected status requires auth
+        let (st, _, _) = send_json(&app, Method::GET, "/api/health", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = send_json(&app, Method::GET, "/api/status", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 2. First-run admin setup issues HttpOnly cookie
+        let (st, hdrs, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/setup",
+            None,
+            Some(serde_json::json!({"username": "admin", "password": "initial-password-123"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let old_cookie = extract_cookie(&hdrs);
+
+        // 3. Change admin password invalidates old session and returns new session
+        let (st, hdrs, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&old_cookie),
+            Some(serde_json::json!({
+                "current_password": "initial-password-123",
+                "new_password": "updated-password-456"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let cookie = extract_cookie(&hdrs);
+
+        let (st, _, _) = send_json(&app, Method::GET, "/api/status", Some(&old_cookie), None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _, _) = send_json(&app, Method::GET, "/api/status", Some(&cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 4. Bulk zone save with category + expected flow + overrides
+        let mut z1 = ZoneConfig::default_for(1);
+        z1.name = "Front Lawn".into();
+        z1.category = ZoneCategory::Lawn;
+        z1.expected_flow_lpm = Some(14.5);
+        z1.ignore_weather = false;
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/zones",
+            Some(&cookie),
+            Some(serde_json::to_value(vec![z1]).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 5. Create and edit program with extra starts + repeat
+        let prog = Program {
+            id: 0,
+            name: "Germination".into(),
+            enabled: true,
+            cadence: ScheduleCadence::Weekly {
+                days_mask: 0b111_1111,
+            },
+            start: StartTrigger::FixedTime { hour: 7, minute: 0 },
+            extra_starts: vec![StartTrigger::FixedTime {
+                hour: 18,
+                minute: 0,
+            }],
+            repeat: Some(ProgramRepeat {
+                count: 1,
+                interval_minutes: 240,
+            }),
+            cycle_soak: None,
+            use_weather: true,
+            steps: vec![ProgramStep {
+                zone_id: ZoneId(1),
+                duration_secs: 300,
+            }],
+        };
+        let (st, _, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/programs",
+            Some(&cookie),
+            Some(serde_json::to_value(&prog).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mut created: Program = serde_json::from_str(&body).unwrap();
+        created.name = "Germination Updated".into();
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/programs/{}", created.id),
+            Some(&cookie),
+            Some(serde_json::to_value(&created).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 6. Global water scale, standby pause, and rain delay persist to SQLite
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/water-scale",
+            Some(&cookie),
+            Some(serde_json::json!({"scale_pct": 125})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) =
+            send_json(&app, Method::POST, "/api/queue/pause", Some(&cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/queue/rain-delay",
+            Some(&cookie),
+            Some(serde_json::json!({"hours": 24})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let persisted = state.store.lock().unwrap().load_runtime_state().unwrap();
+        assert!(persisted.paused);
+        assert!(persisted.rain_delay_until.is_some());
+
+        // 7. Walk-test & run-once queueing
+        let (st, _, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/queue/walk-test",
+            Some(&cookie),
+            Some(serde_json::json!({"duration_secs": 90})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let snap: ControllerSnapshot = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap.queue.len(), 8);
+        assert!(snap.next_scheduled_run.is_some());
+
+        // 8. Sensor validation rejects invalid pulse rate (< 1.0)
+        let bad_sensors = SensorSettings {
+            flow_pulses_per_liter: 0.2,
+            ..SensorSettings::default()
+        };
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/sensors",
+            Some(&cookie),
+            Some(serde_json::to_value(&bad_sensors).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 9. TLS endpoint rejects bad custom PEM and generates self-signed cert cleanly
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/tls",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "enabled": true,
+                "mode": "custom",
+                "custom_cert_pem": "invalid",
+                "custom_key_pem": "invalid"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/tls",
+            Some(&cookie),
+            Some(serde_json::json!({
+                "enabled": true,
+                "mode": "self_signed"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, cert_pem) = send_json(
+            &app,
+            Method::GET,
+            "/api/settings/tls/cert",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+
+        // 10. Config backup & restore round-trip
+        let (st, _, backup_body) =
+            send_json(&app, Method::GET, "/api/config/backup", Some(&cookie), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let backup_val: serde_json::Value = serde_json::from_str(&backup_body).unwrap();
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/config/restore",
+            Some(&cookie),
+            Some(backup_val),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 11. CSV export & activity log endpoints
+        let (st, _, csv_body) = send_json(
+            &app,
+            Method::GET,
+            "/api/analytics/export.csv?days=14",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(csv_body.starts_with("id,started_local,ended_local,"));
+
+        let (st, _, ev_body) = send_json(
+            &app,
+            Method::GET,
+            "/api/events?limit=50",
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let events: Vec<EventLogEntry> = serde_json::from_str(&ev_body).unwrap();
+        assert!(!events.is_empty());
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
 }

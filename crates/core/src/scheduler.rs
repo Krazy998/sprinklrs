@@ -1,18 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 use tracing::warn;
 
 use crate::model::{
-    BlackoutWindow, ControllerSnapshot, CycleSoak, DayPreview, Program, ProgramStep,
-    QueueItemSnapshot, QueueItemState, RunLogEntry, ScheduleCadence, ScheduledRunPreview,
-    StartTrigger, SystemSettings, ZoneConfig, ZoneId, ZoneRole,
+    BlackoutWindow, ControllerSnapshot, CycleSoak, DayPreview, NextScheduledRun, Program,
+    ProgramStep, QueueItemSnapshot, QueueItemState, RunLogEntry, ScheduleCadence,
+    ScheduledRunPreview, StartTrigger, SystemSettings, ZoneConfig, ZoneId, ZoneRole,
 };
 use crate::safety::{RuntimeFuseGuard, SafetyTrip};
 use crate::solar::sunrise_sunset_local_minutes;
 use crate::weather::{
     evaluate_weather, WeatherDayForecast, WeatherDecision, WeatherObservation, WeatherPolicy,
+    WeatherSnapshot,
 };
 
 /// Internal queue item supporting sequential/concurrent groups and cycle-and-soak.
@@ -30,7 +32,7 @@ struct ActiveQueueItem {
     cycle_soak: Option<CycleSoak>,
     manual: bool,
     source: String,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
     accumulated_run_secs: u32,
     accumulated_liters: f64,
     flow_anomaly_streak_secs: u32,
@@ -66,12 +68,13 @@ pub struct IrrigationEngine {
     queue: Vec<ActiveQueueItem>,
     next_item_id: u64,
     paused: bool,
-    rain_delay_until: Option<DateTime<Utc>>,
+    rain_delay_until: Option<Timestamp>,
     /// Tracks `(program_id, local_date, trigger_minute)` to prevent duplicate triggers in the same minute.
-    triggered_marks: HashSet<(u32, NaiveDate, u16)>,
+    triggered_marks: HashSet<(u32, Date, u16)>,
     fuse_guard: RuntimeFuseGuard,
     master_post_lag_secs: u32,
     last_weather_decision: WeatherDecision,
+    last_weather_snapshot: Option<WeatherSnapshot>,
     last_sensors: SensorInputs,
     leak_alarm: bool,
     last_safety_trip: Option<String>,
@@ -91,6 +94,7 @@ impl IrrigationEngine {
             fuse_guard: RuntimeFuseGuard::new(Duration::from_secs(3600)),
             master_post_lag_secs: 0,
             last_weather_decision: WeatherDecision::default(),
+            last_weather_snapshot: None,
             last_sensors: SensorInputs::default(),
             leak_alarm: false,
             last_safety_trip: None,
@@ -120,6 +124,13 @@ impl IrrigationEngine {
         &self.settings
     }
 
+    pub fn set_weather_snapshot(&mut self, snap: Option<WeatherSnapshot>) {
+        if let Some(ref s) = snap {
+            self.last_weather_decision = s.today_decision;
+        }
+        self.last_weather_snapshot = snap;
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -132,11 +143,11 @@ impl IrrigationEngine {
         self.paused = false;
     }
 
-    pub fn set_rain_delay(&mut self, until: Option<DateTime<Utc>>) {
+    pub fn set_rain_delay(&mut self, until: Option<Timestamp>) {
         self.rain_delay_until = until;
     }
 
-    pub fn rain_delay_until(&self) -> Option<DateTime<Utc>> {
+    pub fn rain_delay_until(&self) -> Option<Timestamp> {
         self.rain_delay_until
     }
 
@@ -183,6 +194,30 @@ impl IrrigationEngine {
 
     /// Queues a custom one-shot multi-zone sequence without creating a saved program.
     pub fn enqueue_run_once(&mut self, steps: &[ProgramStep]) -> usize {
+        self.enqueue_manual_steps(steps, "manual:run-once")
+    }
+
+    /// Queues a 1-click yard walk-test across every enabled standard zone in ascending ID order.
+    pub fn enqueue_walk_test(&mut self, duration_secs: u32) -> usize {
+        let mut zone_ids: Vec<ZoneId> = self
+            .zones
+            .values()
+            .filter(|z| z.enabled && z.role == ZoneRole::Standard)
+            .map(|z| z.id)
+            .collect();
+        zone_ids.sort();
+        let dur = duration_secs.clamp(30, 600);
+        let steps: Vec<ProgramStep> = zone_ids
+            .into_iter()
+            .map(|zone_id| ProgramStep {
+                zone_id,
+                duration_secs: dur,
+            })
+            .collect();
+        self.enqueue_manual_steps(&steps, "manual:walk-test")
+    }
+
+    fn enqueue_manual_steps(&mut self, steps: &[ProgramStep], source: &str) -> usize {
         let mut added = 0;
         for step in steps {
             let Some(z) = self.zones.get(&step.zone_id).cloned() else {
@@ -211,7 +246,7 @@ impl IrrigationEngine {
                 master_lead_remaining_secs: lead,
                 cycle_soak: None,
                 manual: true,
-                source: "manual:run-once".to_string(),
+                source: source.to_string(),
                 started_at: None,
                 accumulated_run_secs: 0,
                 accumulated_liters: 0.0,
@@ -294,7 +329,7 @@ impl IrrigationEngine {
     }
 
     /// Stops a specific zone if currently queued/running, returning its completed run log if it ran.
-    pub fn stop_zone(&mut self, zone_id: ZoneId, now: DateTime<Utc>) -> Vec<RunLogEntry> {
+    pub fn stop_zone(&mut self, zone_id: ZoneId, now: Timestamp) -> Vec<RunLogEntry> {
         let mut logs = Vec::new();
         let mut kept = Vec::with_capacity(self.queue.len());
         let zones = &self.zones;
@@ -312,7 +347,7 @@ impl IrrigationEngine {
     }
 
     /// Skips the first running (or pending) queue item.
-    pub fn skip_current(&mut self, now: DateTime<Utc>) -> Option<RunLogEntry> {
+    pub fn skip_current(&mut self, now: Timestamp) -> Option<RunLogEntry> {
         let idx = self
             .queue
             .iter()
@@ -323,7 +358,7 @@ impl IrrigationEngine {
     }
 
     /// Clears the entire queue and de-energizes all valves immediately (emergency stop).
-    pub fn emergency_stop_all(&mut self, now: DateTime<Utc>) -> Vec<RunLogEntry> {
+    pub fn emergency_stop_all(&mut self, now: Timestamp) -> Vec<RunLogEntry> {
         let mut logs = Vec::new();
         let zones = &self.zones;
         for item in self.queue.drain(..) {
@@ -347,7 +382,7 @@ impl IrrigationEngine {
     /// Advances the entire irrigation controller by `dt_secs` (typically 1 second).
     pub fn tick(
         &mut self,
-        now_utc: DateTime<Utc>,
+        now_utc: Timestamp,
         now_mono: Instant,
         weather: WeatherDecision,
         sensors: SensorInputs,
@@ -651,7 +686,7 @@ impl IrrigationEngine {
 
     fn check_program_triggers(
         &mut self,
-        now_utc: DateTime<Utc>,
+        now_utc: Timestamp,
         weather: WeatherDecision,
         sensors: SensorInputs,
         events: &mut Vec<(String, String, String)>,
@@ -664,9 +699,9 @@ impl IrrigationEngine {
         }
 
         let tz_offset = self.settings.effective_tz_offset_mins_at(now_utc);
-        let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
-        let local_date = local_dt.date_naive();
-        let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+        let local_dt = self.settings.local_datetime_at(now_utc);
+        let local_date = local_dt.date();
+        let minute_of_day = (local_dt.hour() as u16) * 60 + (local_dt.minute() as u16);
         let in_blackout = self.settings.blackout.contains_minute(minute_of_day);
         let blackout_label = self.settings.blackout.label();
 
@@ -714,7 +749,7 @@ impl IrrigationEngine {
                     && self.settings.weather.enabled
                     && weather.skip_reason().is_some()
                 {
-                    if let Some(reason) = weather.skip_reason() {
+                    if let Some(reason) = weather.skip_reason_detail() {
                         events.push((
                             "info".to_string(),
                             "weather".to_string(),
@@ -739,9 +774,83 @@ impl IrrigationEngine {
         }
     }
 
+    /// Computes the next upcoming scheduled program run within the next 7 local days,
+    /// including whether it will be skipped (e.g., standby, rain delay, previous 48h rain, pre-rain, blackout).
+    pub fn next_scheduled_run(&self, now_utc: Timestamp) -> Option<NextScheduledRun> {
+        let local_dt = self.settings.local_datetime_at(now_utc);
+        let local_today = local_dt.date();
+        let current_minute = (local_dt.hour() as u16) * 60 + (local_dt.minute() as u16);
+        let tz_offset = self.settings.effective_tz_offset_mins_at(now_utc);
+
+        let zones: Vec<ZoneConfig> = self.zones.values().cloned().collect();
+        let (forecasts, past_rain_48h, yesterday_rain) = match &self.last_weather_snapshot {
+            Some(w) => (w.daily.as_slice(), w.past_rain_48h_mm, w.yesterday_rain_mm),
+            None => (&[][..], 0.0, 0.0),
+        };
+        let days = preview_7_days(
+            local_today,
+            &zones,
+            &self.programs,
+            tz_offset,
+            &self.settings.weather,
+            &self.settings.blackout,
+            self.settings.manual_water_scale_pct,
+            forecasts,
+            past_rain_48h,
+            yesterday_rain,
+        );
+
+        let rain_delay_local_end = self
+            .rain_delay_until
+            .filter(|&u| u > now_utc)
+            .map(|u| self.settings.local_datetime_at(u));
+
+        for (day_idx, day) in days.into_iter().enumerate() {
+            for run in day.runs {
+                if day_idx == 0 && run.start_minute_of_day <= current_minute {
+                    continue;
+                }
+                let mut skipped = run.skipped;
+                let mut skip_reason = run.skip_reason;
+
+                if !skipped && self.paused {
+                    skipped = true;
+                    skip_reason = Some("Standby / Paused".to_string());
+                } else if !skipped {
+                    if let Some(delay_end) = rain_delay_local_end {
+                        let run_h = (run.start_minute_of_day / 60) as i8;
+                        let run_m = (run.start_minute_of_day % 60) as i8;
+                        let run_dt = day.date.at(run_h, run_m, 0, 0);
+                        if run_dt < delay_end {
+                            skipped = true;
+                            skip_reason = Some("Rain delay active".to_string());
+                        }
+                    }
+                }
+
+                return Some(NextScheduledRun {
+                    program_id: run.program_id,
+                    program_name: run.program_name,
+                    date: day.date,
+                    weekday: day.weekday,
+                    start_time_local: run.start_time_local,
+                    duration_secs: if skipped {
+                        run.total_duration_secs
+                    } else {
+                        run.scaled_duration_secs
+                    },
+                    skipped,
+                    skip_reason,
+                    zones: run.zones,
+                });
+            }
+        }
+        None
+    }
+
     pub fn snapshot(
         &self,
-        now_utc: DateTime<Utc>,
+        now_utc: Timestamp,
         dry_run: bool,
         active_zones: Vec<ZoneId>,
     ) -> ControllerSnapshot {
@@ -769,10 +878,15 @@ impl IrrigationEngine {
         let rain_enabled = self.settings.sensors.rain_enabled;
         let soil_enabled = self.settings.sensors.soil_enabled;
         let flow_enabled = self.settings.sensors.flow_enabled;
-        let tz_offset = self.settings.effective_tz_offset_mins_at(now_utc);
-        let local_dt = now_utc + chrono::Duration::minutes(tz_offset as i64);
-        let minute_of_day = (local_dt.hour() * 60 + local_dt.minute()) as u16;
+        let local_dt = self.settings.local_datetime_at(now_utc);
+        let minute_of_day = (local_dt.hour() as u16) * 60 + (local_dt.minute() as u16);
         let blackout_active = self.settings.blackout.contains_minute(minute_of_day);
+        let past_rain_48h_mm = self
+            .last_weather_snapshot
+            .as_ref()
+            .map(|w| w.past_rain_48h_mm)
+            .unwrap_or(0.0);
+        let next_scheduled_run = self.next_scheduled_run(now_utc);
 
         ControllerSnapshot {
             timestamp: now_utc,
@@ -786,6 +900,8 @@ impl IrrigationEngine {
             weather_scale_pct: self.last_weather_decision.scale_pct(),
             manual_water_scale_pct: self.settings.manual_water_scale_pct.clamp(10, 200),
             weather_decision: self.last_weather_decision,
+            past_rain_48h_mm,
+            next_scheduled_run,
             rain_sensor_enabled: rain_enabled,
             rain_sensor_active: rain_enabled && self.last_sensors.rain_detected,
             soil_sensor_enabled: soil_enabled,
@@ -805,7 +921,7 @@ impl IrrigationEngine {
 fn finalize_log(
     zones: &HashMap<ZoneId, ZoneConfig>,
     item: &ActiveQueueItem,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<RunLogEntry> {
     if item.accumulated_run_secs == 0 {
         return None;
@@ -827,10 +943,10 @@ fn finalize_log(
 }
 
 /// Evaluates whether a `ScheduleCadence` runs on `date`.
-pub fn cadence_matches_date(cadence: &ScheduleCadence, date: NaiveDate) -> bool {
+pub fn cadence_matches_date(cadence: &ScheduleCadence, date: Date) -> bool {
     match cadence {
         ScheduleCadence::Weekly { days_mask } => {
-            let bit = 1u8 << date.weekday().num_days_from_monday();
+            let bit = 1u8 << date.weekday().to_monday_zero_offset();
             (days_mask & bit) != 0
         }
         ScheduleCadence::Interval {
@@ -840,10 +956,13 @@ pub fn cadence_matches_date(cadence: &ScheduleCadence, date: NaiveDate) -> bool 
             if *interval_days == 0 {
                 return false;
             }
-            let Ok(anchor) = NaiveDate::parse_from_str(anchor_ymd, "%Y-%m-%d") else {
+            let Ok(anchor) = anchor_ymd.parse::<Date>() else {
                 return false;
             };
-            let diff = (date - anchor).num_days();
+            let diff = anchor
+                .until(date)
+                .map(|s| s.get_days() as i64)
+                .unwrap_or(-1);
             diff >= 0 && (diff % (*interval_days as i64)) == 0
         }
         ScheduleCadence::OddDays => date.day() % 2 == 1,
@@ -854,7 +973,7 @@ pub fn cadence_matches_date(cadence: &ScheduleCadence, date: NaiveDate) -> bool 
 /// Resolves a `StartTrigger` into a local minute-of-day (0..1440).
 pub fn resolve_start_minute(
     start: &StartTrigger,
-    date: NaiveDate,
+    date: Date,
     lat: f64,
     lon: f64,
     tz_offset_mins: i32,
@@ -897,7 +1016,7 @@ pub fn combined_water_scale(
 /// `extra_starts` and intra-day `repeat` intervals, sorted and deduplicated.
 pub fn resolve_program_start_minutes(
     program: &Program,
-    date: NaiveDate,
+    date: Date,
     lat: f64,
     lon: f64,
     tz_offset_mins: i32,
@@ -926,10 +1045,10 @@ pub fn resolve_program_start_minutes(
     mins
 }
 
-/// Generates a visual 7-day weather-adjusted schedule preview.
+/// Generates a visual 7-day weather-adjusted schedule preview (including rolling 48h previous rainfall credit).
 #[allow(clippy::too_many_arguments)]
 pub fn preview_7_days(
-    start_date: NaiveDate,
+    start_date: Date,
     zones: &[ZoneConfig],
     programs: &[Program],
     tz_offset_mins: i32,
@@ -937,29 +1056,51 @@ pub fn preview_7_days(
     blackout: &BlackoutWindow,
     manual_water_scale_pct: u16,
     forecasts: &[WeatherDayForecast],
+    past_rain_48h_mm: f64,
+    yesterday_rain_mm: f64,
 ) -> Vec<DayPreview> {
-    let forecast_map: HashMap<NaiveDate, &WeatherDayForecast> =
+    let forecast_map: HashMap<Date, &WeatherDayForecast> =
         forecasts.iter().map(|f| (f.date, f)).collect();
     let zone_map: HashMap<ZoneId, &ZoneConfig> = zones.iter().map(|z| (z.id, z)).collect();
     let blackout_label = blackout.label();
 
     let mut days = Vec::with_capacity(7);
-    for offset in 0..7 {
-        let Some(date) = start_date.checked_add_days(chrono::Days::new(offset)) else {
+    let mut day_rains: Vec<f64> = Vec::with_capacity(7);
+    for offset in 0..7i64 {
+        let Ok(date) = start_date.checked_add(offset.days()) else {
             continue;
         };
         let fc = forecast_map.get(&date).copied();
+        let rolling_past_48h = match offset {
+            0 => past_rain_48h_mm,
+            1 => yesterday_rain_mm + day_rains.first().copied().unwrap_or(0.0),
+            i => {
+                day_rains.get((i - 2) as usize).copied().unwrap_or(0.0)
+                    + day_rains.get((i - 1) as usize).copied().unwrap_or(0.0)
+            }
+        };
+        let rolling_past_48h = (rolling_past_48h * 10.0).round() / 10.0;
+        day_rains.push(fc.map(|f| f.rain_mm).unwrap_or(0.0));
+
         let weather_decision = if let Some(f) = fc {
             evaluate_weather(
                 policy,
                 WeatherObservation {
                     eto_mm: f.eto_mm,
                     forecast_rain_24h_mm: f.rain_mm,
+                    past_rain_48h_mm: rolling_past_48h,
                     temp_c: f.temp_min_c,
                     temp_max_c: f.temp_max_c,
                     wind_kph: f.wind_max_kph,
                 },
             )
+        } else if policy.enabled
+            && policy.recent_rain_skip_mm > 0.0
+            && rolling_past_48h >= policy.recent_rain_skip_mm
+        {
+            WeatherDecision::SkipRecentRain {
+                past_rain_mm_tenths: (rolling_past_48h * 10.0).round().max(0.0) as u32,
+            }
         } else {
             WeatherDecision::RunScaled { scale_pct: 100 }
         };
@@ -1013,7 +1154,7 @@ pub fn preview_7_days(
                 let skip_reason = if blackout_skipped {
                     Some(format!("Blackout window ({blackout_label})"))
                 } else if weather_skipped {
-                    weather_decision.skip_reason().map(str::to_string)
+                    weather_decision.skip_reason_detail()
                 } else {
                     None
                 };
@@ -1045,9 +1186,10 @@ pub fn preview_7_days(
 
         days.push(DayPreview {
             date,
-            weekday: date.format("%a").to_string(),
+            weekday: date.strftime("%a").to_string(),
             eto_mm: fc.map(|f| f.eto_mm),
             rain_mm: fc.map(|f| f.rain_mm),
+            past_rain_48h_mm: (rolling_past_48h > 0.0).then_some(rolling_past_48h),
             temp_max_c: fc.map(|f| f.temp_max_c),
             temp_min_c: fc.map(|f| f.temp_min_c),
             wind_max_kph: fc.map(|f| f.wind_max_kph),
@@ -1061,9 +1203,10 @@ pub fn preview_7_days(
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
     use crate::model::ProgramStep;
-    use chrono::TimeZone;
 
     #[test]
     fn sequential_same_group_and_concurrent_different_groups() {
@@ -1079,7 +1222,7 @@ mod tests {
         engine.enqueue_manual(ZoneId(2), 2);
         engine.enqueue_manual(ZoneId(3), 2);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t0 = Instant::now();
 
         // Tick 1: Zone 1 (group 0) and Zone 3 (group 1) run concurrently; Zone 2 waits for Zone 1.
@@ -1094,7 +1237,7 @@ mod tests {
 
         // Tick 2: Zone 1 & Zone 3 finish; logs emitted.
         let out2 = engine.tick(
-            now + chrono::Duration::seconds(1),
+            now + SignedDuration::from_secs(1),
             t0 + Duration::from_secs(1),
             WeatherDecision::default(),
             SensorInputs::default(),
@@ -1104,7 +1247,7 @@ mod tests {
 
         // Tick 3: Zone 2 starts now that group 0 is free.
         let out3 = engine.tick(
-            now + chrono::Duration::seconds(2),
+            now + SignedDuration::from_secs(2),
             t0 + Duration::from_secs(2),
             WeatherDecision::default(),
             SensorInputs::default(),
@@ -1145,7 +1288,7 @@ mod tests {
         let mut engine = IrrigationEngine::new(vec![z1, z2], vec![prog], SystemSettings::default());
         engine.trigger_program_now(1, 100);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t0 = Instant::now();
         let o1 = engine.tick(
             now,
@@ -1158,14 +1301,14 @@ mod tests {
 
         // After 2nd second, zone 1 enters soak; zone 2 can run on tick 3!
         let _o2 = engine.tick(
-            now + chrono::Duration::seconds(1),
+            now + SignedDuration::from_secs(1),
             t0 + Duration::from_secs(1),
             WeatherDecision::default(),
             SensorInputs::default(),
             1,
         );
         let o3 = engine.tick(
-            now + chrono::Duration::seconds(2),
+            now + SignedDuration::from_secs(2),
             t0 + Duration::from_secs(2),
             WeatherDecision::default(),
             SensorInputs::default(),
@@ -1184,7 +1327,7 @@ mod tests {
         let mut engine = IrrigationEngine::new(vec![z1, mv], vec![], SystemSettings::default());
         engine.enqueue_manual(ZoneId(1), 5);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t0 = Instant::now();
 
         // First tick: only master valve energized (lead countdown 2 -> 1)
@@ -1199,7 +1342,7 @@ mod tests {
 
         // Second tick: lead finishes (1 -> 0)
         let o2 = engine.tick(
-            now + chrono::Duration::seconds(1),
+            now + SignedDuration::from_secs(1),
             t0 + Duration::from_secs(1),
             WeatherDecision::default(),
             SensorInputs::default(),
@@ -1211,8 +1354,8 @@ mod tests {
     #[test]
     fn cadence_weekly_interval_odd_even() {
         // 2026-11-30 is Monday (bit 0)
-        let mon = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
-        let tue = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let mon = jiff::civil::date(2026, 11, 30);
+        let tue = jiff::civil::date(2026, 12, 1);
         assert!(cadence_matches_date(
             &ScheduleCadence::Weekly {
                 days_mask: 0b0000_0001
@@ -1256,10 +1399,7 @@ mod tests {
                 duration_secs: 600,
             }],
         };
-        let d0 = Utc
-            .with_ymd_and_hms(2026, 11, 29, 0, 0, 0)
-            .unwrap()
-            .date_naive();
+        let d0 = jiff::civil::date(2026, 11, 29);
         let forecasts = vec![WeatherDayForecast {
             date: d0,
             eto_mm: 4.5,
@@ -1277,10 +1417,21 @@ mod tests {
             &BlackoutWindow::default(),
             100,
             &forecasts,
+            0.0,
+            0.0,
         );
         assert_eq!(preview.len(), 7);
         assert!(preview[0].runs[0].skipped);
-        assert_eq!(preview[1].runs[0].scaled_duration_secs, 600);
+        // Day 1 inherits Day 0's 12.0 mm rain as previous rainfall (>= 10.0 mm recent_rain_skip_mm)!
+        assert!(preview[1].runs[0].skipped);
+        assert!(preview[1].runs[0]
+            .skip_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("previous rain"));
+        // Day 3 (after 48h window passes) runs at full 600s!
+        assert!(!preview[3].runs[0].skipped);
+        assert_eq!(preview[3].runs[0].scaled_duration_secs, 600);
     }
 
     #[test]
@@ -1312,7 +1463,7 @@ mod tests {
             }],
         };
 
-        let d0 = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let d0 = jiff::civil::date(2026, 11, 30);
         let mins = resolve_program_start_minutes(&prog, d0, -33.86, 151.2, 660);
         assert_eq!(mins, vec![420, 660, 900, 1110]);
 
@@ -1332,6 +1483,8 @@ mod tests {
             &blackout,
             120,
             &[],
+            0.0,
+            0.0,
         );
         // 07:00 runs at 120% (360s), 11:00 and 15:00 are blocked by blackout, 18:30 runs at 120%
         assert_eq!(preview[0].runs.len(), 4);
@@ -1353,12 +1506,12 @@ mod tests {
         let mut engine = IrrigationEngine::new(vec![z1], vec![], settings);
         engine.enqueue_manual(ZoneId(1), 60);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let t0 = Instant::now();
         let mut tripped = Vec::new();
         for s in 0..30u64 {
             let out = engine.tick(
-                now + chrono::Duration::seconds(s as i64),
+                now + SignedDuration::from_secs(s as i64),
                 t0 + Duration::from_secs(s),
                 WeatherDecision::default(),
                 SensorInputs {

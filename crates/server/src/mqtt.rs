@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use jiff::{SignedDuration, Timestamp};
 use rumqttc::{AsyncClient, Event, Incoming, LastWill, MqttOptions, QoS};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{
@@ -236,6 +236,8 @@ async fn publish_discovery(
     for (slug, name, icon) in [
         ("emergency_stop", "Emergency All-Off", "mdi:alert-octagon"),
         ("skip_zone", "Skip Active Zone", "mdi:skip-next"),
+        ("walk_test", "Zone Walk-Test", "mdi:walk"),
+        ("clear_alarms", "Clear Safety Alarms", "mdi:shield-check"),
         ("check_update", "Check Firmware Updates", "mdi:update"),
     ] {
         let payload = json!({
@@ -257,15 +259,17 @@ async fn publish_discovery(
             .await?;
     }
 
-    for (slug, name, min, max, unit) in [
-        ("rain_delay_hours", "Rain Delay Hours", 0, 168, "h"),
+    for (slug, name, min, max, step, unit) in [
+        ("rain_delay_hours", "Rain Delay Hours", 0, 168, 1, "h"),
         (
             "quick_run_minutes",
             "Default Quick-Run Minutes",
             1,
             120,
+            1,
             "min",
         ),
+        ("water_scale", "Global Water Scale", 10, 200, 5, "%"),
     ] {
         let payload = json!({
             "name": name,
@@ -276,7 +280,7 @@ async fn publish_discovery(
             "command_topic": format!("{base}/cmd/number/{slug}"),
             "min": min,
             "max": max,
-            "step": 1,
+            "step": step,
             "unit_of_measurement": unit,
         });
         client
@@ -289,25 +293,81 @@ async fn publish_discovery(
             .await?;
     }
 
-    for (slug, name, unit, state_class) in [
-        ("weather_scale", "Weather ETo Scale", "%", "measurement"),
-        ("flow_rate", "Water Flow Rate", "L/min", "measurement"),
+    for (slug, name, unit, state_class, dev_class, sensor_avail) in [
+        (
+            "weather_scale",
+            "Weather ETo Scale",
+            Some("%"),
+            Some("measurement"),
+            None,
+            None,
+        ),
+        (
+            "flow_rate",
+            "Water Flow Rate",
+            Some("L/min"),
+            Some("measurement"),
+            None,
+            Some("flow"),
+        ),
+        (
+            "total_water",
+            "Total Water Metered",
+            Some("L"),
+            Some("total_increasing"),
+            Some("water"),
+            None,
+        ),
+        (
+            "past_rain_48h",
+            "Previous 48h Rainfall",
+            Some("mm"),
+            Some("measurement"),
+            Some("precipitation"),
+            None,
+        ),
         (
             "active_remaining",
             "Active Zone Remaining",
-            "s",
-            "measurement",
+            Some("s"),
+            Some("measurement"),
+            Some("duration"),
+            None,
+        ),
+        ("next_run", "Next Scheduled Run", None, None, None, None),
+        (
+            "last_safety_trip",
+            "Last Safety Trip",
+            None,
+            None,
+            None,
+            None,
         ),
     ] {
-        let payload = json!({
+        let mut payload = json!({
             "name": name,
             "unique_id": format!("sprinklrs_{slug}"),
             "device": dev,
-            "availability_topic": avail,
             "state_topic": format!("{base}/sensor/{slug}/state"),
-            "unit_of_measurement": unit,
-            "state_class": state_class,
         });
+        if let Some(kind) = sensor_avail {
+            payload["availability"] = json!([
+                { "topic": avail },
+                { "topic": format!("{base}/sensor_enabled/{kind}") }
+            ]);
+            payload["availability_mode"] = json!("all");
+        } else {
+            payload["availability_topic"] = json!(avail);
+        }
+        if let Some(u) = unit {
+            payload["unit_of_measurement"] = json!(u);
+        }
+        if let Some(sc) = state_class {
+            payload["state_class"] = json!(sc);
+        }
+        if let Some(dc) = dev_class {
+            payload["device_class"] = json!(dc);
+        }
         client
             .publish(
                 format!("{pref}/sensor/sprinklrs/{slug}/config"),
@@ -318,21 +378,37 @@ async fn publish_discovery(
             .await?;
     }
 
-    for (slug, name, dev_class) in [
-        ("rain_sensor", "Rain Sensor", "moisture"),
-        ("soil_wet", "Soil Moisture Wet", "moisture"),
-        ("leak_alarm", "Leak / Burst Alarm", "problem"),
+    for (slug, name, dev_class, sensor_avail) in [
+        ("rain_sensor", "Rain Sensor", Some("moisture"), Some("rain")),
+        (
+            "soil_wet",
+            "Soil Moisture Wet",
+            Some("moisture"),
+            Some("soil"),
+        ),
+        ("leak_alarm", "Leak / Burst Alarm", Some("problem"), None),
+        ("blackout_active", "Blackout Window Active", None, None),
     ] {
-        let payload = json!({
+        let mut payload = json!({
             "name": name,
             "unique_id": format!("sprinklrs_{slug}"),
             "device": dev,
-            "availability_topic": avail,
             "state_topic": format!("{base}/binary_sensor/{slug}/state"),
             "payload_on": "ON",
             "payload_off": "OFF",
-            "device_class": dev_class,
         });
+        if let Some(dc) = dev_class {
+            payload["device_class"] = json!(dc);
+        }
+        if let Some(kind) = sensor_avail {
+            payload["availability"] = json!([
+                { "topic": avail },
+                { "topic": format!("{base}/sensor_enabled/{kind}") }
+            ]);
+            payload["availability_mode"] = json!("all");
+        } else {
+            payload["availability_topic"] = json!(avail);
+        }
         client
             .publish(
                 format!("{pref}/binary_sensor/sprinklrs/{slug}/config"),
@@ -371,6 +447,7 @@ async fn publish_state(
     zones: &[ZoneConfig],
     snap: &ControllerSnapshot,
     quick_run_mins: u16,
+    total_water_liters: f64,
     update_state: &UpdateState,
 ) {
     for z in zones {
@@ -388,13 +465,11 @@ async fn publish_state(
             .await;
     }
 
-    let rain_delay_on = snap
-        .rain_delay_until
-        .map(|u| u > Utc::now())
-        .unwrap_or(false);
+    let now = Timestamp::now();
+    let rain_delay_on = snap.rain_delay_until.map(|u| u > now).unwrap_or(false);
     let rain_delay_hrs = snap
         .rain_delay_until
-        .map(|u| (u - Utc::now()).num_hours().max(0))
+        .map(|u| u.duration_since(now).as_hours().max(0))
         .unwrap_or(0);
     let active_remaining = snap
         .queue
@@ -402,6 +477,22 @@ async fn publish_state(
         .find(|q| q.state == sprinklrs_core::model::QueueItemState::Running)
         .map(|q| q.remaining_secs)
         .unwrap_or(0);
+
+    let next_run_str = match &snap.next_scheduled_run {
+        Some(n) if n.skipped => format!(
+            "{} {} {} (Skipped: {})",
+            n.program_name,
+            n.weekday,
+            n.start_time_local,
+            n.skip_reason.as_deref().unwrap_or("skipped")
+        ),
+        Some(n) => format!("{} · {} {}", n.program_name, n.weekday, n.start_time_local),
+        None => "None scheduled".to_string(),
+    };
+    let last_trip_str = snap
+        .last_safety_trip
+        .clone()
+        .unwrap_or_else(|| "None".to_string());
 
     let latest_version = match update_state {
         UpdateState::Available { latest, .. } => latest.trim_start_matches('v').to_string(),
@@ -412,6 +503,33 @@ async fn publish_state(
     };
 
     let pairs: Vec<(String, String)> = vec![
+        (
+            format!("{base}/sensor_enabled/rain"),
+            if snap.rain_sensor_enabled {
+                "online"
+            } else {
+                "offline"
+            }
+            .into(),
+        ),
+        (
+            format!("{base}/sensor_enabled/soil"),
+            if snap.soil_sensor_enabled {
+                "online"
+            } else {
+                "offline"
+            }
+            .into(),
+        ),
+        (
+            format!("{base}/sensor_enabled/flow"),
+            if snap.flow_sensor_enabled {
+                "online"
+            } else {
+                "offline"
+            }
+            .into(),
+        ),
         (
             format!("{base}/switch/system_pause/state"),
             if snap.paused { "ON" } else { "OFF" }.into(),
@@ -429,6 +547,10 @@ async fn publish_state(
             quick_run_mins.to_string(),
         ),
         (
+            format!("{base}/number/water_scale/state"),
+            snap.manual_water_scale_pct.to_string(),
+        ),
+        (
             format!("{base}/sensor/weather_scale/state"),
             snap.weather_scale_pct.to_string(),
         ),
@@ -437,8 +559,21 @@ async fn publish_state(
             format!("{:.2}", snap.flow_rate_lpm),
         ),
         (
+            format!("{base}/sensor/total_water/state"),
+            format!("{:.2}", total_water_liters),
+        ),
+        (
+            format!("{base}/sensor/past_rain_48h/state"),
+            format!("{:.1}", snap.past_rain_48h_mm),
+        ),
+        (
             format!("{base}/sensor/active_remaining/state"),
             active_remaining.to_string(),
+        ),
+        (format!("{base}/sensor/next_run/state"), next_run_str),
+        (
+            format!("{base}/sensor/last_safety_trip/state"),
+            last_trip_str,
         ),
         (
             format!("{base}/binary_sensor/rain_sensor/state"),
@@ -451,6 +586,10 @@ async fn publish_state(
         (
             format!("{base}/binary_sensor/leak_alarm/state"),
             if snap.leak_alarm { "ON" } else { "OFF" }.into(),
+        ),
+        (
+            format!("{base}/binary_sensor/blackout_active/state"),
+            if snap.blackout_active { "ON" } else { "OFF" }.into(),
         ),
         (
             format!("{base}/update/state"),
@@ -486,7 +625,7 @@ async fn handle_command(state: &Arc<AppState>, base: &str, topic: &str, payload:
             } else if cmd.eq_ignore_ascii_case("CLOSE") {
                 let logs = {
                     let mut eng = state.engine.lock().expect("engine lock");
-                    eng.stop_zone(zone_id, Utc::now())
+                    eng.stop_zone(zone_id, Timestamp::now())
                 };
                 if let Ok(store) = state.store.lock() {
                     for l in &logs {
@@ -508,19 +647,22 @@ async fn handle_command(state: &Arc<AppState>, base: &str, topic: &str, payload:
                     eng.resume();
                 }
             }
+            state.persist_runtime_state();
             state.broadcast_snapshot();
         }
         "switch/rain_delay" => {
             if let Ok(mut eng) = state.engine.lock() {
                 if cmd.eq_ignore_ascii_case("ON") {
-                    eng.set_rain_delay(Some(Utc::now() + chrono::Duration::hours(24)));
+                    eng.set_rain_delay(Some(Timestamp::now() + SignedDuration::from_hours(24)));
                 } else {
                     eng.set_rain_delay(None);
                 }
             }
+            state.persist_runtime_state();
             state.broadcast_snapshot();
         }
         "button/emergency_stop" => {
+            state.record_event("warn", "safety", "Emergency ALL-OFF triggered via MQTT");
             state.emergency_all_off();
         }
         "button/skip_zone" => {
@@ -528,7 +670,7 @@ async fn handle_command(state: &Arc<AppState>, base: &str, topic: &str, payload:
                 .engine
                 .lock()
                 .ok()
-                .and_then(|mut e| e.skip_current(Utc::now()));
+                .and_then(|mut e| e.skip_current(Timestamp::now()));
             if let Some(l) = log {
                 if let Ok(store) = state.store.lock() {
                     let _ = store.insert_run_log(&l);
@@ -536,16 +678,39 @@ async fn handle_command(state: &Arc<AppState>, base: &str, topic: &str, payload:
             }
             state.broadcast_snapshot();
         }
+        "button/walk_test" => {
+            let added = state
+                .engine
+                .lock()
+                .map(|mut e| e.enqueue_walk_test(120))
+                .unwrap_or(0);
+            if added > 0 {
+                state.record_event(
+                    "info",
+                    "manual",
+                    format!("Started zone walk-test via MQTT ({added} zones × 120s)"),
+                );
+            }
+            state.broadcast_snapshot();
+        }
+        "button/clear_alarms" => {
+            if let Ok(mut eng) = state.engine.lock() {
+                eng.clear_safety_alarms();
+            }
+            state.record_event("info", "safety", "Safety alarms cleared via MQTT");
+            state.broadcast_snapshot();
+        }
         "number/rain_delay_hours" => {
             if let Ok(hrs) = cmd.parse::<f64>() {
                 let h = hrs.round().clamp(0.0, 168.0) as i64;
                 if let Ok(mut eng) = state.engine.lock() {
                     eng.set_rain_delay(if h > 0 {
-                        Some(Utc::now() + chrono::Duration::hours(h))
+                        Some(Timestamp::now() + SignedDuration::from_hours(h))
                     } else {
                         None
                     });
                 }
+                state.persist_runtime_state();
                 state.broadcast_snapshot();
             }
         }
@@ -560,6 +725,25 @@ async fn handle_command(state: &Arc<AppState>, base: &str, topic: &str, payload:
                         let _ = store.save_settings(&s);
                     }
                 }
+                state.broadcast_snapshot();
+            }
+        }
+        "number/water_scale" => {
+            if let Ok(pct) = cmd.parse::<f64>() {
+                let clamped = pct.round().clamp(10.0, 200.0) as u16;
+                if let Ok(mut eng) = state.engine.lock() {
+                    let mut s = eng.settings().clone();
+                    s.manual_water_scale_pct = clamped;
+                    eng.set_settings(s.clone());
+                    if let Ok(store) = state.store.lock() {
+                        let _ = store.save_settings(&s);
+                    }
+                }
+                state.record_event(
+                    "info",
+                    "schedule",
+                    format!("Global water scale set to {clamped}% via MQTT"),
+                );
                 state.broadcast_snapshot();
             }
         }
@@ -667,9 +851,28 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                                 warn!(%err, "failed to publish MQTT discovery configs");
                             }
                             let snap = state.current_snapshot();
-                            let quick_mins = state.engine.lock().map(|e| e.settings().default_quick_run_mins).unwrap_or(10);
+                            let quick_mins = state
+                                .engine
+                                .lock()
+                                .map(|e| e.settings().default_quick_run_mins)
+                                .unwrap_or(10);
+                            let total_liters = state
+                                .store
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.total_metered_liters().ok())
+                                .unwrap_or(0.0);
                             let upd = state.update_state.read().await.clone();
-                            publish_state(&client, &base, &zones, &snap, quick_mins, &upd).await;
+                            publish_state(
+                                &client,
+                                &base,
+                                &zones,
+                                &snap,
+                                quick_mins,
+                                total_liters,
+                                &upd,
+                            )
+                            .await;
                         }
                         Ok(Event::Incoming(Incoming::Publish(p))) => {
                             let payload = String::from_utf8_lossy(&p.payload);
@@ -687,15 +890,33 @@ pub async fn run_mqtt_bridge(state: Arc<AppState>) {
                 Ok(snap) = rx.recv() => {
                     if state.mqtt_connected.load(Ordering::Relaxed) {
                         let total = state.total_zones();
-                        let zones = state
+                        let (zones, total_liters) = state
                             .store
                             .lock()
                             .ok()
-                            .and_then(|s| s.list_zones_up_to(total).ok())
+                            .map(|s| {
+                                (
+                                    s.list_zones_up_to(total).unwrap_or_default(),
+                                    s.total_metered_liters().unwrap_or(0.0),
+                                )
+                            })
                             .unwrap_or_default();
-                        let quick_mins = state.engine.lock().map(|e| e.settings().default_quick_run_mins).unwrap_or(10);
+                        let quick_mins = state
+                            .engine
+                            .lock()
+                            .map(|e| e.settings().default_quick_run_mins)
+                            .unwrap_or(10);
                         let upd = state.update_state.read().await.clone();
-                        publish_state(&client, &base, &zones, &snap, quick_mins, &upd).await;
+                        publish_state(
+                            &client,
+                            &base,
+                            &zones,
+                            &snap,
+                            quick_mins,
+                            total_liters,
+                            &upd,
+                        )
+                        .await;
                     }
                 }
             }

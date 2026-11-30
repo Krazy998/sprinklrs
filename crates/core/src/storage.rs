@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AnalyticsSummary, DailyAnalytics, EventLogEntry, Program, RunLogEntry, SystemSettings,
-    ZoneAnalytics, ZoneCategory, ZoneConfig, ZoneId, ZoneRole,
+    AnalyticsSummary, DailyAnalytics, EventLogEntry, PersistedRuntimeState, Program, RunLogEntry,
+    SystemSettings, ZoneAnalytics, ZoneCategory, ZoneConfig, ZoneId, ZoneRole,
 };
 use crate::weather::WeatherSnapshot;
 
@@ -24,7 +24,7 @@ pub struct UserRecord {
     pub id: i64,
     pub username: String,
     pub password_hash: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// SQLite-backed persistence configured with WAL mode and strict foreign keys.
@@ -460,7 +460,7 @@ impl Store {
         self.conn.execute(
             "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('system_settings', ?1, ?2) \
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            params![json, Utc::now().to_rfc3339()],
+            params![json, Timestamp::now().to_string()],
         )?;
         Ok(())
     }
@@ -485,9 +485,44 @@ impl Store {
         self.conn.execute(
             "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('weather_cache', ?1, ?2) \
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            params![json, Utc::now().to_rfc3339()],
+            params![json, Timestamp::now().to_string()],
         )?;
         Ok(())
+    }
+
+    pub fn load_runtime_state(&self) -> Result<PersistedRuntimeState, StorageError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key='runtime_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match val {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Ok(PersistedRuntimeState::default()),
+        }
+    }
+
+    pub fn save_runtime_state(&self, rt: &PersistedRuntimeState) -> Result<(), StorageError> {
+        let json = serde_json::to_string(rt)?;
+        self.conn.execute(
+            "INSERT INTO kv_settings (key, value_json, updated_at) VALUES ('runtime_state', ?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            params![json, Timestamp::now().to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns cumulative all-time metered water volume in liters (for Home Assistant Water Dashboard).
+    pub fn total_metered_liters(&self) -> Result<f64, StorageError> {
+        let sum: f64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(flow_liters), 0.0) FROM run_log",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((sum * 100.0).round() / 100.0)
     }
 
     // ---- Run Log & Analytics ----
@@ -499,8 +534,8 @@ impl Store {
             params![
                 entry.zone_id.0 as i64,
                 entry.zone_name,
-                entry.started_at.to_rfc3339(),
-                entry.ended_at.to_rfc3339(),
+                entry.started_at.to_string(),
+                entry.ended_at.to_string(),
                 entry.duration_secs as i64,
                 entry.flow_liters,
                 entry.source,
@@ -510,7 +545,7 @@ impl Store {
     }
 
     pub fn list_run_logs_since(&self, days: u32) -> Result<Vec<RunLogEntry>, StorageError> {
-        let since = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let since = (Timestamp::now() - SignedDuration::from_hours(days as i64 * 24)).to_string();
         let mut stmt = self.conn.prepare(
             "SELECT id, zone_id, zone_name, started_at, ended_at, duration_secs, flow_liters, source \
              FROM run_log WHERE started_at >= ?1 ORDER BY id DESC",
@@ -522,12 +557,12 @@ impl Store {
                 id: r.get(0)?,
                 zone_id: ZoneId(r.get::<_, u16>(1)?),
                 zone_name: r.get(2)?,
-                started_at: DateTime::parse_from_rfc3339(&s_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                ended_at: DateTime::parse_from_rfc3339(&e_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                started_at: s_str
+                    .parse::<Timestamp>()
+                    .unwrap_or_else(|_| Timestamp::now()),
+                ended_at: e_str
+                    .parse::<Timestamp>()
+                    .unwrap_or_else(|_| Timestamp::now()),
                 duration_secs: r.get::<_, u32>(5)?,
                 flow_liters: r.get(6)?,
                 source: r.get(7)?,
@@ -552,10 +587,7 @@ impl Store {
         let total_runs: u64 = all_runs.len() as u64;
 
         for r in &all_runs {
-            let offset_mins = settings.effective_tz_offset_mins_at(r.started_at);
-            let local_date = (r.started_at + chrono::Duration::minutes(offset_mins as i64))
-                .format("%Y-%m-%d")
-                .to_string();
+            let local_date = settings.local_datetime_at(r.started_at).date().to_string();
             let dur = r.duration_secs as u64;
             total_duration_secs += dur;
             total_liters += r.flow_liters;
@@ -614,7 +646,7 @@ impl Store {
     ) -> Result<i64, StorageError> {
         self.conn.execute(
             "INSERT INTO event_log (timestamp, level, category, message) VALUES (?1, ?2, ?3, ?4)",
-            params![Utc::now().to_rfc3339(), level, category, message],
+            params![Timestamp::now().to_string(), level, category, message],
         )?;
         let id = self.conn.last_insert_rowid();
         // Keep the latest 500 events so SQLite stays compact on Raspberry Pi SD cards.
@@ -634,9 +666,7 @@ impl Store {
             let ts: String = r.get(1)?;
             Ok(EventLogEntry {
                 id: r.get(0)?,
-                timestamp: DateTime::parse_from_rfc3339(&ts)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                timestamp: ts.parse::<Timestamp>().unwrap_or_else(|_| Timestamp::now()),
                 level: r.get(2)?,
                 category: r.get(3)?,
                 message: r.get(4)?,
@@ -657,7 +687,7 @@ impl Store {
     pub fn create_user(&self, username: &str, password_hash: &str) -> Result<i64, StorageError> {
         self.conn.execute(
             "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
-            params![username, password_hash, Utc::now().to_rfc3339()],
+            params![username, password_hash, Timestamp::now().to_string()],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -676,9 +706,7 @@ impl Store {
                         id: r.get(0)?,
                         username: r.get(1)?,
                         password_hash: r.get(2)?,
-                        created_at: DateTime::parse_from_rfc3339(&ts)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
+                        created_at: ts.parse::<Timestamp>().unwrap_or_else(|_| Timestamp::now()),
                     })
                 },
             )
@@ -690,11 +718,11 @@ impl Store {
         &self,
         token_hash: &str,
         user_id: i64,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?1, ?2, ?3)",
-            params![token_hash, user_id, expires_at.to_rfc3339()],
+            params![token_hash, user_id, expires_at.to_string()],
         )?;
         Ok(())
     }
@@ -710,8 +738,8 @@ impl Store {
             )
             .optional()?;
         if let Some((username, exp_str)) = row {
-            if let Ok(exp) = DateTime::parse_from_rfc3339(&exp_str) {
-                if exp.with_timezone(&Utc) > Utc::now() {
+            if let Ok(exp) = exp_str.parse::<Timestamp>() {
+                if exp > Timestamp::now() {
                     return Ok(Some(username));
                 }
             }
@@ -798,13 +826,13 @@ mod tests {
         assert_eq!(store.list_programs().unwrap()[0].extra_starts.len(), 1);
         assert!(store.delete_program(prog.id).unwrap());
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         store
             .insert_run_log(&RunLogEntry {
                 id: 0,
                 zone_id: ZoneId(1),
                 zone_name: "Front Lawn".into(),
-                started_at: now - chrono::Duration::seconds(300),
+                started_at: now - SignedDuration::from_secs(300),
                 ended_at: now,
                 duration_secs: 300,
                 flow_liters: 42.5,
@@ -829,29 +857,20 @@ mod tests {
 
     #[test]
     fn analytics_daily_groups_by_controller_local_timezone() {
-        use chrono::{Datelike, TimeZone};
+        use jiff::tz::Offset;
 
         let store = Store::open_in_memory().unwrap();
-        // Use a timestamp that is 20:00 UTC yesterday (= 07:00 AEDT today in Australia/Sydney!)
-        let today_utc = Utc::now().date_naive();
-        let yesterday_utc = today_utc.pred_opt().unwrap();
-        let started_utc = Utc
-            .with_ymd_and_hms(
-                yesterday_utc.year(),
-                yesterday_utc.month(),
-                yesterday_utc.day(),
-                20,
-                0,
-                0,
-            )
-            .unwrap();
+        // Use a timestamp that is 20:00 UTC yesterday (= 06:00/07:00 today in Australia/Sydney!)
+        let today_utc = Offset::UTC.to_datetime(Timestamp::now()).date();
+        let yesterday_utc = today_utc.yesterday().unwrap();
+        let started_utc: Timestamp = format!("{yesterday_utc}T20:00:00Z").parse().unwrap();
         store
             .insert_run_log(&RunLogEntry {
                 id: 0,
                 zone_id: ZoneId(1),
                 zone_name: "Front Lawn".into(),
                 started_at: started_utc,
-                ended_at: started_utc + chrono::Duration::seconds(600),
+                ended_at: started_utc + SignedDuration::from_secs(600),
                 duration_secs: 600,
                 flow_liters: 50.0,
                 source: "program:Morning".into(),
@@ -866,10 +885,7 @@ mod tests {
         let summary = store.analytics_summary(7, &sydney).unwrap();
         assert_eq!(summary.daily.len(), 1);
         // 20:00 UTC yesterday + 10h/11h = next calendar day (today_utc) in Sydney!
-        assert_eq!(
-            summary.daily[0].date,
-            today_utc.format("%Y-%m-%d").to_string()
-        );
+        assert_eq!(summary.daily[0].date, today_utc.to_string());
     }
 
     #[test]
@@ -915,7 +931,11 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let uid = store.create_user("admin", "hash-v1").unwrap();
         store
-            .create_session("tok1", uid, Utc::now() + chrono::Duration::days(1))
+            .create_session(
+                "tok1",
+                uid,
+                Timestamp::now() + SignedDuration::from_hours(24),
+            )
             .unwrap();
         assert!(store.validate_session("tok1").unwrap().is_some());
 

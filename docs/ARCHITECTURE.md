@@ -14,24 +14,26 @@ flowchart TD
 ```
 
 ### `crates/core` (`sprinklrs-core`)
-- **Pure domain logic** with no GPIO or HTTP dependencies so every scheduling, cycle-and-soak, weather scaling, and safety fuse rule is exhaustively unit-testable on any host.
-- **SQLite (WAL mode)** via `rusqlite` (`bundled` feature) with `synchronous = NORMAL`, `foreign_keys = ON`, and `busy_timeout = 5000` for crash-resilient persistence and minimal SD card wear.
-- **Hard per-zone safety fuse (`RuntimeFuseGuard`)** operates independently from schedule state and immediately trips shutoff if any valve remains energized past its configured maximum runtime.
+- **Pure domain logic** with no GPIO or HTTP dependencies so every scheduling, multi-start/repeat, blackout window, cycle-and-soak, weather scaling, past-48h rain credit, and safety fuse/flow-anomaly rule is exhaustively unit-testable on any host.
+- **DST-aware time handling** powered by `jiff` (with bundled IANA tzdb), supporting automatic host timezone tracking or explicit IANA zone selection for scheduling, NOAA solar triggers, Open-Meteo local calendar alignment, and local-timezone analytics bucketing.
+- **SQLite (WAL mode)** via `rusqlite` (`bundled` feature) with `synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000`, idempotent `ensure_column()` migrations, persisted standby/rain-delay runtime state, and a rolling 500-entry controller activity log (`event_log`).
+- **Hard per-zone safety fuse (`RuntimeFuseGuard`) & flow anomaly detection** operate independently from schedule state, tripping shutoff on max-runtime breach or burst flow and raising alerts on idle leaks or sustained low/high per-zone flow deviations.
 
 ### `crates/hardware` (`sprinklrs-hardware`)
-- **`ValveDriver` trait** decouples the engine from physical GPIO so the exact same daemon runs in `--dry-run` simulator mode or against live OSPi 74HC595 hardware.
-- **Rising-edge solenoid stagger** drops closing valves immediately and sequences newly opening valves one-by-one (default 150ms spacing) to avoid 24VAC PSU brownouts.
+- **`ValveDriver` trait** decouples the engine from physical GPIO so the exact same daemon runs in `--dry-run` simulator mode or against live OSPi 74HC595 hardware (1–9 boards / 8–72 stations, live resizable).
+- **OSPi shift timing & EMI resilience**: 15 µs DATA/CLOCK and 20 µs LATCH delays, full 72-bit chain flush, resting-HIGH latch, rising-edge solenoid stagger (150 ms default), and 10 s periodic register refresh.
+- **Hot-reloadable GPIO sensors**: debounced rain & soil inputs and interrupt-driven pulse flow meter with configurable `pulses/L` calibration.
 - **Multi-layered fail-safe**: `Drop` pulls `OE=HIGH` and shifts out zeros; `[profile.release]` retains `panic = "unwind"`; graceful `SIGTERM`/`SIGINT` triggers `emergency_all_off()`; systemd watchdog restarts hung processes.
 
 ### `crates/updater` (`sprinklrs-updater`)
 - Polls `Krazy998/sprinklrs` GitHub Releases (supporting a read-only fine-grained PAT while the repo is private).
-- Verifies SHA-256 and Ed25519 signature against `RELEASE_PUBLIC_KEY_HEX` baked into the binary at compile time.
-- Refuses to swap or restart while any valve is active (`DeferredValvesActive`), and retains `.prev` backup for atomic rollback.
+- Verifies SHA-256 and Ed25519 signature via `ring` against `RELEASE_PUBLIC_KEY_HEX` baked into the binary at compile time.
+- Refuses to swap or restart while any valve is active (`DeferredValvesActive`), stages alongside the running binary (with `EXDEV` fallback), retains `.prev` backup for atomic rollback, and triggers clean systemd restart (`NOTIFY_SOCKET`).
 
 ### `crates/server` (`sprinklrs-server` -> `sprinklrs`)
 - Single binary entrypoint combining:
-  - Axum HTTP API + WebSocket live event stream
+  - Axum HTTP / pure-Rust HTTPS (`tokio-rustls` + `rcgen` self-signed or custom PEM) API + `ws://`/`wss://` WebSocket live snapshot stream
   - Embedded Svelte 5 PWA (`rust-embed` from `web/dist`)
-  - Argon2id session & bearer token authentication (planned)
-  - Home Assistant MQTT Auto-Discovery bridge with LWT availability
-  - Scheduler tick loop + hardware safety watchdog
+  - Argon2id `HttpOnly` session cookie authentication (`; Secure` when HTTPS active), in-app password rotation, and `--reset-admin` CLI recovery
+  - Home Assistant MQTT Auto-Discovery bridge with patched `rustls 0.23` TLS tunnel and LWT availability
+  - Scheduler tick loop, hourly Open-Meteo sync, and hardware safety watchdog

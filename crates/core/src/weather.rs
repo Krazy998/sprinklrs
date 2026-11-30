@@ -1,6 +1,11 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tracing::info;
+
+fn default_recent_rain_skip_mm() -> f64 {
+    10.0
+}
 
 /// Weather guards and Open-Meteo ETo scaling configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +17,9 @@ pub struct WeatherPolicy {
     pub baseline_eto_mm: f64,
     /// Skip scheduled runs if forecasted precipitation over 24h exceeds this threshold (mm).
     pub pre_rain_skip_mm: f64,
+    /// Skip scheduled runs if total rainfall over the past 48h meets or exceeds this threshold (mm). Set to 0 to disable.
+    #[serde(default = "default_recent_rain_skip_mm")]
+    pub recent_rain_skip_mm: f64,
     /// Freeze guard cutoff in °C.
     pub freeze_guard_c: f64,
     /// High wind guard cutoff in km/h.
@@ -33,6 +41,7 @@ impl Default for WeatherPolicy {
             longitude: 151.2093,
             baseline_eto_mm: 4.5,
             pre_rain_skip_mm: 5.0,
+            recent_rain_skip_mm: 10.0,
             freeze_guard_c: 2.0,
             wind_guard_kph: 30.0,
             heatwave_temp_c: 35.0,
@@ -48,6 +57,8 @@ impl Default for WeatherPolicy {
 pub struct WeatherObservation {
     pub eto_mm: f64,
     pub forecast_rain_24h_mm: f64,
+    #[serde(default)]
+    pub past_rain_48h_mm: f64,
     pub temp_c: f64,
     pub temp_max_c: f64,
     pub wind_kph: f64,
@@ -56,7 +67,7 @@ pub struct WeatherObservation {
 /// One day of forecasted weather from Open-Meteo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeatherDayForecast {
-    pub date: NaiveDate,
+    pub date: Date,
     pub eto_mm: f64,
     pub rain_mm: f64,
     pub temp_max_c: f64,
@@ -67,10 +78,16 @@ pub struct WeatherDayForecast {
 /// Cached 7-day + current weather snapshot fetched from Open-Meteo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeatherSnapshot {
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     pub current_temp_c: f64,
     pub current_wind_kph: f64,
     pub current_rain_mm: f64,
+    /// Total observed precipitation over the past 2 calendar days (`past_days=2`).
+    #[serde(default)]
+    pub past_rain_48h_mm: f64,
+    /// Observed precipitation for yesterday alone (used to project tomorrow's rolling 48h rain).
+    #[serde(default)]
+    pub yesterday_rain_mm: f64,
     pub today_decision: WeatherDecision,
     pub daily: Vec<WeatherDayForecast>,
 }
@@ -81,6 +98,7 @@ pub struct WeatherSnapshot {
 pub enum WeatherDecision {
     RunScaled { scale_pct: u16 },
     SkipPreRain,
+    SkipRecentRain { past_rain_mm_tenths: u32 },
     SkipFreeze,
     SkipHighWind,
 }
@@ -89,7 +107,10 @@ impl WeatherDecision {
     pub fn scale_pct(&self) -> u16 {
         match self {
             Self::RunScaled { scale_pct } => *scale_pct,
-            Self::SkipPreRain | Self::SkipFreeze | Self::SkipHighWind => 0,
+            Self::SkipPreRain
+            | Self::SkipRecentRain { .. }
+            | Self::SkipFreeze
+            | Self::SkipHighWind => 0,
         }
     }
 
@@ -97,8 +118,24 @@ impl WeatherDecision {
         match self {
             Self::RunScaled { .. } => None,
             Self::SkipPreRain => Some("Pre-rain forecast skip"),
+            Self::SkipRecentRain { .. } => Some("Previous rainfall skip (past 48h)"),
             Self::SkipFreeze => Some("Freeze guard active"),
             Self::SkipHighWind => Some("High wind guard active"),
+        }
+    }
+
+    pub fn skip_reason_detail(&self) -> Option<String> {
+        match *self {
+            Self::RunScaled { .. } => None,
+            Self::SkipPreRain => Some("Pre-rain forecast skip".to_string()),
+            Self::SkipRecentRain {
+                past_rain_mm_tenths,
+            } => Some(format!(
+                "Skipped due to previous rain ({:.1} mm in past 48h)",
+                past_rain_mm_tenths as f64 / 10.0
+            )),
+            Self::SkipFreeze => Some("Freeze guard active".to_string()),
+            Self::SkipHighWind => Some("High wind guard active".to_string()),
         }
     }
 }
@@ -109,7 +146,7 @@ impl Default for WeatherDecision {
     }
 }
 
-/// Evaluates weather guards (freeze, wind, pre-rain, heatwave boost) and computes local ETo scaling %.
+/// Evaluates weather guards (freeze, wind, pre-rain, recent 48h rain, heatwave boost) and computes local ETo scaling %.
 pub fn evaluate_weather(policy: &WeatherPolicy, obs: WeatherObservation) -> WeatherDecision {
     if !policy.enabled {
         return WeatherDecision::RunScaled { scale_pct: 100 };
@@ -122,6 +159,11 @@ pub fn evaluate_weather(policy: &WeatherPolicy, obs: WeatherObservation) -> Weat
     }
     if obs.forecast_rain_24h_mm >= policy.pre_rain_skip_mm {
         return WeatherDecision::SkipPreRain;
+    }
+    if policy.recent_rain_skip_mm > 0.0 && obs.past_rain_48h_mm >= policy.recent_rain_skip_mm {
+        return WeatherDecision::SkipRecentRain {
+            past_rain_mm_tenths: (obs.past_rain_48h_mm * 10.0).round().max(0.0) as u32,
+        };
     }
 
     let mut raw_pct = if policy.baseline_eto_mm > 0.0 {
@@ -185,7 +227,7 @@ pub async fn fetch_open_meteo(
         "https://api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
          &current=temperature_2m,wind_speed_10m,precipitation\
          &daily=et0_fao_evapotranspiration,precipitation_sum,temperature_2m_max,temperature_2m_min,wind_speed_10m_max\
-         &forecast_days=7&timezone={tz_param}",
+         &past_days=2&forecast_days=7&timezone={tz_param}",
         policy.latitude, policy.longitude
     );
 
@@ -203,12 +245,12 @@ pub async fn fetch_open_meteo(
         .await?;
     let daily_raw = resp.daily.ok_or(WeatherError::InvalidPayload)?;
 
-    let mut daily = Vec::with_capacity(daily_raw.time.len());
+    let mut all_days = Vec::with_capacity(daily_raw.time.len());
     for i in 0..daily_raw.time.len() {
-        let Ok(date) = NaiveDate::parse_from_str(&daily_raw.time[i], "%Y-%m-%d") else {
+        let Ok(date) = daily_raw.time[i].parse::<Date>() else {
             continue;
         };
-        daily.push(WeatherDayForecast {
+        all_days.push(WeatherDayForecast {
             date,
             eto_mm: daily_raw
                 .et0_fao_evapotranspiration
@@ -243,9 +285,21 @@ pub async fn fetch_open_meteo(
         });
     }
 
-    if daily.is_empty() {
+    if all_days.is_empty() {
         return Err(WeatherError::InvalidPayload);
     }
+
+    // Open-Meteo returns `past_days=2` entries first followed by `forecast_days=7`.
+    let (past_slice, forecast_slice) = if all_days.len() > 7 {
+        let past_len = all_days.len() - 7;
+        all_days.split_at(past_len)
+    } else {
+        (&[][..], &all_days[..])
+    };
+    let past_rain_48h_mm: f64 =
+        (past_slice.iter().map(|d| d.rain_mm).sum::<f64>() * 10.0).round() / 10.0;
+    let yesterday_rain_mm: f64 = past_slice.last().map(|d| d.rain_mm).unwrap_or(0.0);
+    let daily: Vec<WeatherDayForecast> = forecast_slice.to_vec();
 
     let current = resp.current.unwrap_or(OpenMeteoCurrent {
         temperature_2m: Some(daily[0].temp_max_c),
@@ -262,6 +316,7 @@ pub async fn fetch_open_meteo(
         WeatherObservation {
             eto_mm: daily[0].eto_mm,
             forecast_rain_24h_mm: daily[0].rain_mm,
+            past_rain_48h_mm,
             temp_c: current_temp_c.min(daily[0].temp_min_c),
             temp_max_c: daily[0].temp_max_c,
             wind_kph: current_wind_kph,
@@ -271,16 +326,19 @@ pub async fn fetch_open_meteo(
     info!(
         lat = policy.latitude,
         lon = policy.longitude,
+        past_rain_48h_mm,
         ?today_decision,
         days = daily.len(),
-        "fetched Open-Meteo 7-day forecast"
+        "fetched Open-Meteo 7-day forecast + 48h rainfall history"
     );
 
     Ok(WeatherSnapshot {
-        fetched_at: Utc::now(),
+        fetched_at: Timestamp::now(),
         current_temp_c,
         current_wind_kph,
         current_rain_mm,
+        past_rain_48h_mm,
+        yesterday_rain_mm,
         today_decision,
         daily,
     })
@@ -300,6 +358,7 @@ mod tests {
                 WeatherObservation {
                     eto_mm: 4.5,
                     forecast_rain_24h_mm: 0.0,
+                    past_rain_48h_mm: 0.0,
                     temp_c: 22.0,
                     temp_max_c: 26.0,
                     wind_kph: 10.0,
@@ -315,6 +374,7 @@ mod tests {
                 WeatherObservation {
                     eto_mm: 4.5,
                     forecast_rain_24h_mm: 0.0,
+                    past_rain_48h_mm: 0.0,
                     temp_c: 28.0,
                     temp_max_c: 38.0,
                     wind_kph: 10.0,
@@ -323,12 +383,36 @@ mod tests {
             WeatherDecision::RunScaled { scale_pct: 120 }
         );
 
+        // Recent rainfall over past 48h triggers explicit SkipRecentRain
+        let recent = evaluate_weather(
+            &policy,
+            WeatherObservation {
+                eto_mm: 5.0,
+                forecast_rain_24h_mm: 0.0,
+                past_rain_48h_mm: 18.4,
+                temp_c: 20.0,
+                temp_max_c: 25.0,
+                wind_kph: 8.0,
+            },
+        );
+        assert_eq!(
+            recent,
+            WeatherDecision::SkipRecentRain {
+                past_rain_mm_tenths: 184
+            }
+        );
+        assert!(recent
+            .skip_reason_detail()
+            .unwrap()
+            .contains("18.4 mm in past 48h"));
+
         assert_eq!(
             evaluate_weather(
                 &policy,
                 WeatherObservation {
                     eto_mm: 4.5,
                     forecast_rain_24h_mm: 8.2,
+                    past_rain_48h_mm: 0.0,
                     temp_c: 18.0,
                     temp_max_c: 22.0,
                     wind_kph: 5.0,
@@ -343,6 +427,7 @@ mod tests {
                 WeatherObservation {
                     eto_mm: 4.5,
                     forecast_rain_24h_mm: 0.0,
+                    past_rain_48h_mm: 0.0,
                     temp_c: 1.5,
                     temp_max_c: 12.0,
                     wind_kph: 5.0,
@@ -357,6 +442,7 @@ mod tests {
                 WeatherObservation {
                     eto_mm: 4.5,
                     forecast_rain_24h_mm: 0.0,
+                    past_rain_48h_mm: 0.0,
                     temp_c: 20.0,
                     temp_max_c: 24.0,
                     wind_kph: 35.0,

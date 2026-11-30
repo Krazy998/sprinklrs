@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use chrono::Utc;
 use clap::Parser;
+use jiff::Timestamp;
 use sprinklrs_core::scheduler::{IrrigationEngine, SensorInputs};
 use sprinklrs_core::storage::Store;
 use sprinklrs_core::weather::{fetch_open_meteo, WeatherDecision};
@@ -125,7 +125,7 @@ async fn run_engine_loop(state: Arc<AppState>) {
         interval.tick().await;
         tick_count += 1;
 
-        let now_utc = Utc::now();
+        let now_utc = Timestamp::now();
         let now_mono = Instant::now();
 
         let sensor_readings = state
@@ -223,6 +223,9 @@ async fn run_weather_loop(state: Arc<AppState>) {
         match fetch_open_meteo(&policy, tz.as_deref()).await {
             Ok(snap) => {
                 *state.weather_cache.write().await = Some(snap.clone());
+                if let Ok(mut eng) = state.engine.lock() {
+                    eng.set_weather_snapshot(Some(snap.clone()));
+                }
                 if let Ok(store) = state.store.lock() {
                     let _ = store.save_weather_cache(&snap);
                 }
@@ -295,6 +298,7 @@ async fn main() -> anyhow::Result<()> {
     let zones = store.ensure_default_zones(hw_config.total_zones())?;
     let programs = store.list_programs()?;
     let cached_weather = store.load_weather_cache()?;
+    let persisted_rt = store.load_runtime_state()?;
 
     let tls_acceptor = if settings.tls.enabled {
         Some(
@@ -308,7 +312,16 @@ async fn main() -> anyhow::Result<()> {
 
     let driver = build_driver(cli.dry_run, hw_config.clone())?;
     let sensors = build_sensor_driver(cli.dry_run, &settings.sensors);
-    let engine = IrrigationEngine::new(zones, programs, settings);
+    let mut engine = IrrigationEngine::new(zones, programs, settings);
+    engine.set_weather_snapshot(cached_weather.clone());
+    if persisted_rt.paused {
+        engine.pause();
+    }
+    if let Some(until) = persisted_rt.rain_delay_until {
+        if until > Timestamp::now() {
+            engine.set_rain_delay(Some(until));
+        }
+    }
     let (ws_tx, _) = broadcast::channel(64);
 
     let state = Arc::new(AppState {

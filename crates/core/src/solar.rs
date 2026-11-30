@@ -2,16 +2,12 @@
 
 use std::f64::consts::PI;
 
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::Date;
 
 /// Approximate local solar sunrise and sunset times in minutes from UTC midnight (0..1440).
 /// Returns `None` for polar day/night where the sun does not cross the horizon.
-pub fn sunrise_sunset_utc_minutes(
-    date: NaiveDate,
-    lat_deg: f64,
-    lon_deg: f64,
-) -> Option<(f64, f64)> {
-    let day_of_year = date.ordinal() as f64;
+pub fn sunrise_sunset_utc_minutes(date: Date, lat_deg: f64, lon_deg: f64) -> Option<(f64, f64)> {
+    let day_of_year = date.day_of_year() as f64;
     // Fractional year in radians (NOAA approximation)
     let gamma = 2.0 * PI / 365.0 * (day_of_year - 1.0);
 
@@ -50,7 +46,7 @@ pub fn sunrise_sunset_utc_minutes(
 
 /// Computes local minute-of-day (0..1440) for sunrise and sunset given a fixed UTC offset in minutes.
 pub fn sunrise_sunset_local_minutes(
-    date: NaiveDate,
+    date: Date,
     lat_deg: f64,
     lon_deg: f64,
     tz_offset_mins: i32,
@@ -69,7 +65,7 @@ mod tests {
     fn computes_reasonable_sydney_sunrise_and_sunset() {
         // Sydney (-33.8688, 151.2093), AEST (+10h = +600m) in late November (summer)
         // Expected sunrise ~05:40 local (340m), sunset ~19:50 local (1190m)
-        let date = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        let date = jiff::civil::date(2026, 11, 29);
         let (sr, ss) = sunrise_sunset_local_minutes(date, -33.8688, 151.2093, 600).unwrap();
         assert!((270..=360).contains(&sr), "unexpected sunrise minute: {sr}");
         assert!(
