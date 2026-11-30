@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
-  import type { Program, StartTrigger, ZoneConfig } from '../lib/types';
+  import type { Program, ScheduleCadence, StartTrigger, ZoneConfig } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
@@ -47,6 +47,24 @@
       return `${String(st.hour).padStart(2, '0')}:${String(st.minute).padStart(2, '0')}`;
     }
     return `${st.type.replace('_offset', '')} (${st.offset_minutes >= 0 ? '+' : ''}${st.offset_minutes}m)`;
+  }
+
+  function formatCadenceLabel(c: ScheduleCadence): string {
+    if (c.type === 'weekly') {
+      if (c.days_mask === 0b1111111) return 'Every day';
+      const selected = DAYS.filter((_, idx) => (c.days_mask & (1 << idx)) !== 0);
+      return selected.length > 0 ? selected.join(', ') : 'No days selected';
+    }
+    if (c.type === 'interval') {
+      return `Every ${c.interval_days} day${c.interval_days === 1 ? '' : 's'} (from ${c.anchor_ymd})`;
+    }
+    if (c.type === 'odd_days') return 'Odd calendar days';
+    return 'Even calendar days';
+  }
+
+  function zoneLabel(zoneId: number): string {
+    const z = zones.find((item) => item.id === zoneId);
+    return z ? `Z${zoneId} · ${z.name}` : `Zone ${zoneId}`;
   }
 
   function addExtraStart() {
@@ -247,7 +265,7 @@
             <div>
               <h3 class="font-semibold text-slate-100">{p.name}</h3>
               <p class="text-xs text-slate-400">
-                {p.cadence.type} · {formatStartTrigger(p.start)}
+                {formatStartTrigger(p.start)}
                 {(p.extra_starts ?? []).length > 0
                   ? ` + ${(p.extra_starts ?? []).map(formatStartTrigger).join(', ')}`
                   : ''}
@@ -287,10 +305,31 @@
               </button>
             </div>
           </div>
-          <div class="mt-3 flex flex-wrap gap-2">
+
+          <!-- Active Run Days / Cadence -->
+          <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {#if p.cadence.type === 'weekly'}
+              {#each DAYS as d, idx}
+                {@const active = (p.cadence.days_mask & (1 << idx)) !== 0}
+                <span
+                  class="rounded border px-2 py-0.5 text-[11px] font-medium {active
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-800/80 bg-slate-950/60 text-slate-600'}"
+                >
+                  {d}
+                </span>
+              {/each}
+            {:else}
+              <span class="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                {formatCadenceLabel(p.cadence)}
+              </span>
+            {/if}
+          </div>
+
+          <div class="mt-2.5 flex flex-wrap gap-2">
             {#each p.steps as s}
               <span class="rounded-md border border-slate-800 bg-slate-950 px-2 py-1 text-xs text-slate-300">
-                Zone {s.zone_id}: {formatDuration(s.duration_secs)}
+                {zoneLabel(s.zone_id)}: {formatDuration(s.duration_secs)}
               </span>
             {/each}
           </div>
