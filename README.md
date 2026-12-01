@@ -6,7 +6,7 @@
 
 An ultra-lightweight, fail-safe sprinkler controller rewritten from the ground up in pure Rust for **Raspberry Pi (OSPi)** hardware.
 
-`sprinklrs` was built to unlock modern irrigation capabilities that are difficult to run on constrained microcontroller hardware—combining strong security, predictive weather control, hardware fail-safes, and automatic Home Assistant integration in a single zero-dependency binary.
+`sprinklrs` was built to unlock modern irrigation capabilities that are difficult to run on constrained microcontroller hardware. Combining strong security, predictive weather control, hardware fail-safes, and automatic Home Assistant integration in a single zero-dependency binary.
 
 ![sprinklrs Dashboard](docs/images/dashboard.jpg)
 
