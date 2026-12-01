@@ -15,7 +15,6 @@ pub const GITHUB_REPO: &str = "Krazy998/sprinklrs";
 
 /// Baked-in 32-byte Ed25519 release-signing public key (hex-encoded).
 /// Matching private key is stored in GitHub Secret `RELEASE_SIGNING_KEY_HEX`.
-/// See `docs/RELEASE_SIGNING.md`.
 pub const RELEASE_PUBLIC_KEY_HEX: &str =
     "43ac4c4a6c21bd8ee3b2b06554600d252efde2343b4e262a2aa5a723b47e4750";
 

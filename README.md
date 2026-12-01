@@ -4,7 +4,9 @@
 [![Release](https://img.shields.io/github/v/release/Krazy998/sprinklrs)](https://github.com/Krazy998/sprinklrs/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 
-An ultra-lightweight, fail-safe sprinkler controller written in pure Rust for **Raspberry Pi (OSPi)**—built as a modern, single-binary replacement for OpenSprinkler Firmware with zero runtime dependencies.
+An ultra-lightweight, fail-safe sprinkler controller rewritten from the ground up in pure Rust for **Raspberry Pi (OSPi)** hardware.
+
+`sprinklrs` was built to unlock modern irrigation capabilities that are difficult to run on constrained microcontroller hardware—combining strong security, predictive weather control, hardware fail-safes, and automatic Home Assistant integration in a single zero-dependency binary.
 
 ![sprinklrs Dashboard](docs/images/dashboard.jpg)
 
@@ -12,13 +14,13 @@ An ultra-lightweight, fail-safe sprinkler controller written in pure Rust for **
 
 ## Key Features
 
-- **Single ARM64 / ARMv7 binary** — Bundled SQLite (WAL mode), pure-Rust HTTPS (`rustls`/`rcgen`/`ring`), DST-aware timezones (`jiff`), and an embedded offline-first Svelte 5 + Tailwind PWA with **Dark & Light themes**.
-- **OSPi 74HC595 hardware & fail-safes** — Supports 1–9 chained boards (8–72 stations, live resizable), 15 µs shift timing with 10 s EMI refresh, rising-edge solenoid stagger (prevents 24VAC transformer brownouts), `Drop`/signal fail-safe pulling `OE=HIGH`, hard per-zone max-runtime fuses, dedicated **Master Valve / Pump Start** indicators, and a `--dry-run` simulator.
-- **Flexible irrigation scheduling** — Weekly, interval, odd/even, and NOAA sunrise/sunset schedules; multiple start times & intra-day repeats (germination mode); cycle-and-soak; watering blackout windows; global manual water scale (`10%–200%`); master valve lead/lag offsets; sequential & concurrent groups; ad-hoc run-once sequences; 1-click yard **Walk-Test**; and persistent standby / rain delay across reboots.
-- **Predictive smart weather (Open-Meteo, free / no API key)** — FAO-56 ETo watering scaling, **past-48h rainfall credit** with clear skip visibility, pre-rain forecast skip, freeze/wind/heatwave guards, and a 7-day local-timezone schedule preview.
-- **GPIO sensors & analytics** — Debounced rain & soil sensors, interrupt-driven pulse flow meter (configurable pulses/L, idle leak alarm, burst shutoff, and per-zone expected flow anomaly detection), local-TZ runtime & water cost charts, zone run history, and CSV export.
-- **Native Home Assistant integration** — MQTT Auto-Discovery (auth + TLS) exposing `valve`, `switch`, `button`, `number`, `sensor` (including **Water / Energy Dashboard** `total_increasing` liters), `binary_sensor`, and `update` entities—plus a HACS-installable zero-config Lovelace card ([Krazy998/sprinklrs-card](https://github.com/Krazy998/sprinklrs-card)).
-- **Security & verified auto-updates** — Argon2id `HttpOnly` session auth, in-app password rotation + `--reset-admin` recovery, optional HTTPS (self-signed or custom PEM), JSON config backup/restore, and signed GitHub Releases verified via **SHA-256 + Ed25519** (`ring`) with an inline **What's New** changelog, idle-valve deferral, and versioned rollback.
+- **Ultra-lightweight single binary** — Pure Rust with bundled SQLite, an embedded offline-ready web UI & mobile PWA (**Dark & Light themes**), and zero runtime dependencies.
+- **Fail-safe OSPi hardware control** — Supports 8–72 stations (1–9 chained boards), solenoid surge staggering, hard per-zone max-runtime fuses, dedicated Master Valve / Pump Start support, automatic fail-off on crash or shutdown, and a Dry-Run simulator mode.
+- **Flexible scheduling** — Weekly, interval, odd/even, and sunrise/sunset programs; multiple starts & germination repeats; cycle-and-soak; watering blackout windows; global water scaling; run-once sequences; 1-click Walk-Test; and persistent standby / rain delay across reboots.
+- **Predictive smart weather** — Free Open-Meteo integration (no API key) with ETo watering scaling, past-48h rainfall credit, pre-rain / freeze / wind / heatwave guards, and a 7-day weather-adjusted schedule preview.
+- **Sensors & water analytics** — Supports rain, soil moisture, and pulse flow sensors (with leak, burst, and per-zone flow anomaly protection), plus daily runtime charts, water cost estimation, run history, and CSV export.
+- **Automatic Home Assistant integration** — Native MQTT Auto-Discovery (including HA Water / Energy Dashboard tracking) and a companion HACS Lovelace card ([Krazy998/sprinklrs-card](https://github.com/Krazy998/sprinklrs-card)) with zero manual entity setup.
+- **Strong security & verified updates** — Hardened non-root systemd service, Argon2id authentication, optional built-in HTTPS, JSON config backup/restore, and cryptographically signed one-click updates with a **What's New** changelog and versioned rollback.
 
 ---
 
@@ -127,5 +129,4 @@ See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) for the complete auto-disco
 - [Hardware & Fail-Safe Design](docs/HARDWARE.md)
 - [Home Assistant MQTT & Lovelace Card](docs/HOME_ASSISTANT.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [Release Signing & Verified Auto-Updater](docs/RELEASE_SIGNING.md)
 - [Contributing & Local Dry-Run Development](CONTRIBUTING.md) · [Security Policy](SECURITY.md)

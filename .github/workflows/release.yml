@@ -114,7 +114,7 @@ jobs:
           RELEASE_SIGNING_KEY_HEX: ${{ secrets.RELEASE_SIGNING_KEY_HEX }}
         run: |
           if [ -z "$RELEASE_SIGNING_KEY_HEX" ]; then
-            echo "::error::RELEASE_SIGNING_KEY_HEX secret is not set. See docs/RELEASE_SIGNING.md."
+            echo "::error::RELEASE_SIGNING_KEY_HEX secret is not set."
             exit 1
           fi
           python3 scripts/sign_release.py release-artifacts/sprinklrs-*
