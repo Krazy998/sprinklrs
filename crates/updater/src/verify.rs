@@ -1,4 +1,4 @@
-use ring::signature::{UnparsedPublicKey, ED25519};
+use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +55,7 @@ pub fn verify_artifact(
 
 #[cfg(test)]
 mod tests {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 
     use super::*;
     use crate::RELEASE_PUBLIC_KEY_HEX;

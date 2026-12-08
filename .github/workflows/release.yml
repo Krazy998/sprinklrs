@@ -75,6 +75,7 @@ jobs:
       - name: Build release binary
         env:
           CARGO_TERM_COLOR: always
+          AWS_LC_SYS_CMAKE_BUILDER: "0"
         run: |
           export ${{ matrix.cc_env }}=${{ matrix.linker }}
           export ${{ matrix.ar_env }}=${{ matrix.ar }}

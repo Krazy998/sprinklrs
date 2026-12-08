@@ -1,7 +1,8 @@
 //! Pure-Rust HTTPS / TLS server and self-signed / custom PEM certificate management.
 //!
-//! Uses `rcgen` (ECDSA P-256 self-signed certs), `rustls` + `tokio-rustls` (unified `ring`
-//! crypto provider), and `hyper` HTTP/1.1 with WebSocket upgrades (`wss://`).
+//! Uses `rcgen` (ECDSA P-256 self-signed certs), `rustls` + `tokio-rustls` (unified `aws-lc-rs`
+//! crypto provider with post-quantum TLS key exchange support), and `hyper` HTTP/1.1 with
+//! WebSocket upgrades (`wss://`).
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -23,6 +24,11 @@ use tracing::{debug, info, warn};
 
 const SELF_SIGNED_CERT_FILE: &str = "selfsigned.crt";
 const SELF_SIGNED_KEY_FILE: &str = "selfsigned.key";
+
+/// Installs the unified `aws-lc-rs` crypto provider for `rustls` (shared by HTTPS, `reqwest`, and MQTTS).
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 pub fn tls_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tls")
@@ -255,7 +261,7 @@ mod tests {
 
     #[test]
     fn generates_and_validates_self_signed_certificate() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
         let (cert, key) = generate_self_signed_pem("sprinklrs-pi").expect("generate cert");
         assert!(cert.contains("BEGIN CERTIFICATE"));
         assert!(key.contains("BEGIN PRIVATE KEY"));
@@ -264,7 +270,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_or_mismatched_pem_pair() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
         assert!(validate_pem_pair("", "").is_err());
         assert!(validate_pem_pair("not a pem", "not a key").is_err());
 
@@ -275,7 +281,7 @@ mod tests {
 
     #[test]
     fn persists_and_reloads_self_signed_cert_on_disk() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
         let tmp = std::env::temp_dir().join(format!("sprinklrs-tls-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let (c1, k1) = ensure_self_signed_cert(&tmp, "pi4").expect("first generation");

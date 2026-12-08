@@ -255,8 +255,8 @@ async fn run_updater_loop(state: Arc<AppState>) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Install unified pure-Rust/ring crypto provider for rustls (shared by reqwest & MQTT TLS).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install unified aws-lc-rs crypto provider for rustls (shared by HTTPS, reqwest & MQTT TLS).
+    tls::install_crypto_provider();
 
     tracing_subscriber::fmt()
         .with_env_filter(

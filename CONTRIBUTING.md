@@ -9,7 +9,7 @@ sprinklrs/
 ├── crates/
 │   ├── core/       # Domain models, scheduler, safety fuses, weather ETo engine, SQLite WAL store
 │   ├── hardware/   # OSPi 74HC595 driver, Dry-Run simulator, debounced & pulse flow sensors
-│   ├── updater/    # GitHub Releases poller, SHA-256 + Ed25519 (ring) verifier, atomic swap/rollback
+│   ├── updater/    # GitHub Releases poller, SHA-256 + Ed25519 (aws-lc-rs) verifier, atomic swap/rollback
 │   └── server/     # `sprinklrs` binary: CLI, Axum HTTP/HTTPS+WS API, embedded PWA, MQTT bridge
 ├── web/            # Offline-first Svelte 5 + Vite + Tailwind CSS PWA (Dark & Light themes)
 ├── deploy/         # Interactive TUI installer + hardened non-root systemd service & watchdog

@@ -1886,7 +1886,7 @@ mod tests {
     use super::*;
 
     fn test_app() -> (Router, Arc<AppState>, std::path::PathBuf) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_crypto_provider();
         let data_dir = std::env::temp_dir().join(format!(
             "sprinklrs-api-test-{}-{}",
             std::process::id(),
