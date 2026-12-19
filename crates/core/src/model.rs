@@ -596,6 +596,8 @@ pub struct ControllerSnapshot {
     #[serde(default)]
     pub flow_sensor_enabled: bool,
     pub flow_rate_lpm: f64,
+    #[serde(default)]
+    pub flow_total_pulses: u64,
     pub leak_alarm: bool,
     pub last_safety_trip: Option<String>,
 }

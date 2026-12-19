@@ -1,16 +1,22 @@
 <script lang="ts">
   import { apiFetch, formatDuration } from '../lib/api';
-  import type { EventLogEntry, SystemInfoResponse, UpdaterStatus } from '../lib/types';
+  import type {
+    ControllerSnapshot,
+    EventLogEntry,
+    SystemInfoResponse,
+    UpdaterStatus,
+  } from '../lib/types';
   import HelpTip from './HelpTip.svelte';
 
   interface Props {
+    snapshot: ControllerSnapshot | null;
     systemInfo: SystemInfoResponse | null;
     events: EventLogEntry[];
     updater: UpdaterStatus | null;
     onRefresh: () => void;
   }
 
-  let { systemInfo, events, updater, onRefresh }: Props = $props();
+  let { snapshot, systemInfo, events, updater, onRefresh }: Props = $props();
   let busy = $state(false);
   let busyAction = $state<'check' | 'install' | 'rollback' | null>(null);
   let notice = $state<string | null>(null);
@@ -369,8 +375,9 @@
             </div>
             <div class="grid grid-cols-4 gap-2 sm:grid-cols-8">
               {#each board.bits as b}
+                {@const isActive = snapshot ? snapshot.active_zones.includes(b.zone_id) : b.active}
                 <div
-                  class="rounded-md border px-2 py-1.5 text-center text-[11px] {b.active
+                  class="rounded-md border px-2 py-1.5 text-center text-[11px] {isActive
                     ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
                     : 'border-slate-800 bg-slate-900 text-slate-400'}"
                 >
@@ -385,11 +392,29 @@
 
       <!-- GPIO Sensor Pins -->
       <div class="space-y-2 pt-2">
-        <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Configured GPIO Sensor Inputs
-        </h4>
+        <div class="flex items-center justify-between">
+          <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Configured GPIO Sensor Inputs
+          </h4>
+          {#if snapshot}
+            <span class="text-[10px] font-medium text-emerald-400">Live via WebSocket</span>
+          {/if}
+        </div>
         <div class="grid gap-3 sm:grid-cols-3">
           {#each systemInfo.gpio.sensors as s}
+            {@const liveText = !s.enabled
+              ? 'Disabled'
+              : snapshot && s.name === 'Pulse Flow Meter'
+                ? `${snapshot.flow_rate_lpm.toFixed(2)} L/min (${snapshot.flow_total_pulses ?? 0} pulses)`
+                : snapshot && s.name === 'Rain Sensor'
+                  ? snapshot.rain_sensor_active
+                    ? 'WET (active)'
+                    : 'Dry'
+                  : snapshot && s.name === 'Soil Moisture'
+                    ? snapshot.soil_wet
+                      ? 'WET (saturated)'
+                      : 'Normal'
+                    : s.live_value}
             <div class="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
               <div class="flex items-center justify-between">
                 <span class="font-semibold text-slate-100">{s.name}</span>
@@ -402,7 +427,7 @@
                 </span>
               </div>
               <p class="mt-1 font-mono {s.enabled ? 'text-sky-300' : 'text-slate-500'}">
-                {s.enabled ? s.live_value : 'Disabled'}
+                {liveText}
               </p>
               <p class="mt-1 text-[11px] text-slate-500">{s.config}</p>
             </div>

@@ -53,8 +53,17 @@ impl AppState {
             .lock()
             .map(|drv| drv.active_zones())
             .unwrap_or_default();
+        let total_pulses = self
+            .last_sensor_readings
+            .lock()
+            .map(|r| r.total_pulses)
+            .unwrap_or(0);
         let engine = self.engine.lock().expect("engine mutex poisoned");
-        engine.snapshot(Timestamp::now(), self.dry_run, active_zones)
+        let mut snap = engine.snapshot(Timestamp::now(), self.dry_run, active_zones);
+        if snap.flow_sensor_enabled {
+            snap.flow_total_pulses = total_pulses;
+        }
+        snap
     }
 
     pub fn broadcast_snapshot(&self) {

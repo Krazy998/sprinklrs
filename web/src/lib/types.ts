@@ -114,6 +114,7 @@ export interface ControllerSnapshot {
   soil_wet: boolean;
   flow_sensor_enabled: boolean;
   flow_rate_lpm: number;
+  flow_total_pulses?: number;
   leak_alarm: boolean;
   last_safety_trip: string | null;
 }

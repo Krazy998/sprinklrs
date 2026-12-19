@@ -230,7 +230,7 @@
     {:else if activeTab === 'settings' && settings}
       <SettingsTab {zones} {settings} {systemInfo} onRefresh={loadAllData} />
     {:else if activeTab === 'system'}
-      <SystemTab {systemInfo} {events} {updater} onRefresh={refreshSystemInfo} />
+      <SystemTab {snapshot} {systemInfo} {events} {updater} onRefresh={refreshSystemInfo} />
     {/if}
   </div>
 {/if}

@@ -6,18 +6,25 @@ use crate::model::ZoneId;
 /// Safety violation that triggers an immediate zone or global shutoff.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SafetyTrip {
-    #[error("zone {zone:?} exceeded hard max runtime fuse ({max_secs}s)")]
+    #[error("zone {} exceeded hard max runtime fuse ({max_secs}s)", .zone.0)]
     MaxRuntimeExceeded { zone: ZoneId, max_secs: u32 },
-    #[error("freeze guard active ({temp_c_tenths} tenths °C)")]
+    #[error("freeze guard active ({:.1}°C)", *.temp_c_tenths as f64 / 10.0)]
     FreezeGuard { temp_c_tenths: i16 },
     #[error("high wind guard active ({wind_kph} km/h)")]
     HighWindGuard { wind_kph: u16 },
-    #[error("flow burst detected ({flow_lpm_tenths} tenths L/min) — emergency shutoff")]
+    #[error(
+        "flow burst detected ({:.1} L/min) — emergency shutoff",
+        *.flow_lpm_tenths as f64 / 10.0
+    )]
     FlowBurst { flow_lpm_tenths: u32 },
-    #[error("idle flow leak detected ({flow_lpm_tenths} tenths L/min while valves closed)")]
+    #[error(
+        "idle flow leak detected ({:.1} L/min while valves closed)",
+        *.flow_lpm_tenths as f64 / 10.0
+    )]
     FlowLeak { flow_lpm_tenths: u32 },
     #[error(
-        "low flow anomaly on zone {zone:?}: measured {:.1} L/min vs expected {:.1} L/min (possible closed tap, clog, or solenoid fault)",
+        "low flow anomaly on zone {}: measured {:.1} L/min vs expected {:.1} L/min (possible closed tap, clog, or solenoid fault)",
+        .zone.0,
         *.actual_tenths as f64 / 10.0,
         *.expected_tenths as f64 / 10.0
     )]
@@ -27,7 +34,8 @@ pub enum SafetyTrip {
         actual_tenths: u32,
     },
     #[error(
-        "high flow anomaly on zone {zone:?}: measured {:.1} L/min vs expected {:.1} L/min (possible broken sprinkler head or line leak)",
+        "high flow anomaly on zone {}: measured {:.1} L/min vs expected {:.1} L/min (possible broken sprinkler head or line leak)",
+        .zone.0,
         *.actual_tenths as f64 / 10.0,
         *.expected_tenths as f64 / 10.0
     )]

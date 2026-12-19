@@ -912,6 +912,7 @@ impl IrrigationEngine {
             } else {
                 0.0
             },
+            flow_total_pulses: 0,
             leak_alarm: self.leak_alarm,
             last_safety_trip: self.last_safety_trip.clone(),
         }
