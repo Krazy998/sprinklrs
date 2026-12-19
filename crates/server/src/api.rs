@@ -18,7 +18,7 @@ use sprinklrs_core::model::{
 };
 use sprinklrs_core::scheduler::preview_7_days;
 use sprinklrs_core::weather::{fetch_open_meteo, WeatherPolicy, WeatherSnapshot};
-use sprinklrs_hardware::sensors::{build_sensor_driver, SensorReadings};
+use sprinklrs_hardware::sensors::{build_sensor_driver, SensorReadings, SimulatedSensors};
 use sprinklrs_updater::github::{
     download_and_verify_release, fetch_latest_release, is_newer_version,
 };
@@ -1214,29 +1214,91 @@ async fn update_mqtt_settings(
     Ok(Json(updated))
 }
 
-async fn update_sensor_settings(
-    _auth: AuthUser,
-    State(state): State<Arc<AppState>>,
-    Json(sensors_cfg): Json<SensorSettings>,
-) -> ApiResult<SystemSettings> {
-    if !sensors_cfg.flow_pulses_per_liter.is_finite() || sensors_cfg.flow_pulses_per_liter < 1.0 {
+/// Drops the currently active sensor driver *before* opening new GPIO lines so re-saving
+/// settings on an already-active pin (e.g. GPIO 14 flow meter) never hits Linux `EBUSY`.
+fn reload_sensor_driver(state: &AppState, cfg: &SensorSettings) {
+    if let Ok(mut drv) = state.sensors.lock() {
+        *drv = Box::new(SimulatedSensors::new());
+        *drv = build_sensor_driver(state.dry_run, cfg);
+    }
+    if let Ok(mut readings) = state.last_sensor_readings.lock() {
+        *readings = SensorReadings::default();
+    }
+}
+
+fn validate_sensor_settings(cfg: &SensorSettings) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    if !cfg.flow_pulses_per_liter.is_finite() || cfg.flow_pulses_per_liter < 1.0 {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "pulse flow meter rate must be at least 1.0 pulses/L",
         ));
     }
-    if !sensors_cfg.leak_threshold_lpm.is_finite() || sensors_cfg.leak_threshold_lpm < 0.0 {
+    if !cfg.leak_threshold_lpm.is_finite() || cfg.leak_threshold_lpm < 0.0 {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "leak threshold must be >= 0 L/min",
         ));
     }
-    if !sensors_cfg.burst_threshold_lpm.is_finite() || sensors_cfg.burst_threshold_lpm <= 0.0 {
+    if !cfg.burst_threshold_lpm.is_finite() || cfg.burst_threshold_lpm <= 0.0 {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "burst cutoff threshold must be > 0 L/min",
         ));
     }
+
+    // OSPi 74HC595 shift-register control pins (CLK=4, OE=17, LATCH=22, DATA=27).
+    const OSPI_RESERVED_PINS: [u8; 4] = [4, 17, 22, 27];
+    let enabled_pins: Vec<(&str, u8)> = [
+        cfg.rain_enabled
+            .then_some(("Rain sensor", cfg.rain_gpio_pin)),
+        cfg.soil_enabled
+            .then_some(("Soil moisture sensor", cfg.soil_gpio_pin)),
+        cfg.flow_enabled
+            .then_some(("Pulse flow meter", cfg.flow_gpio_pin)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    for &(name, pin) in &enabled_pins {
+        if pin > 27 {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!("{name} GPIO pin {pin} is out of valid Raspberry Pi BCM range (0–27)"),
+            ));
+        }
+        if OSPI_RESERVED_PINS.contains(&pin) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{name} cannot use BCM GPIO {pin} (reserved for OSPi 74HC595 shift-register control)"
+                ),
+            ));
+        }
+    }
+
+    for i in 0..enabled_pins.len() {
+        for j in (i + 1)..enabled_pins.len() {
+            let (name_a, pin_a) = enabled_pins[i];
+            let (name_b, pin_b) = enabled_pins[j];
+            if pin_a == pin_b {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("{name_a} and {name_b} cannot both be enabled on BCM GPIO {pin_a}"),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn update_sensor_settings(
+    _auth: AuthUser,
+    State(state): State<Arc<AppState>>,
+    Json(sensors_cfg): Json<SensorSettings>,
+) -> ApiResult<SystemSettings> {
+    validate_sensor_settings(&sensors_cfg)?;
 
     let updated = {
         let store = state
@@ -1257,14 +1319,8 @@ async fn update_sensor_settings(
         eng.set_settings(updated.clone());
     }
 
-    // Hot-reload live GPIO/simulated sensor driver so pin/rate/enable changes take effect immediately.
-    let new_driver = build_sensor_driver(state.dry_run, &updated.sensors);
-    if let Ok(mut drv) = state.sensors.lock() {
-        *drv = new_driver;
-    }
-    if let Ok(mut readings) = state.last_sensor_readings.lock() {
-        *readings = SensorReadings::default();
-    }
+    // Hot-reload live GPIO/simulated sensor driver safely (drop old handles first).
+    reload_sensor_driver(&state, &updated.sensors);
 
     info!(
         rain_enabled = updated.sensors.rain_enabled,
@@ -1601,10 +1657,7 @@ async fn restore_config_backup(
         eng.set_zones(zones.clone());
         eng.set_programs(programs.clone());
     }
-    let new_sensors = build_sensor_driver(state.dry_run, &backup.settings.sensors);
-    if let Ok(mut drv) = state.sensors.lock() {
-        *drv = new_sensors;
-    }
+    reload_sensor_driver(&state, &backup.settings.sensors);
 
     state.record_event(
         "info",
@@ -2110,7 +2163,8 @@ mod tests {
         assert_eq!(snap.queue.len(), 8);
         assert!(snap.next_scheduled_run.is_some());
 
-        // 8. Sensor validation rejects invalid pulse rate (< 1.0)
+        // 8. Sensor validation rejects invalid pulse rate, pin conflicts, and OSPi reserved pins,
+        //    but allows flow meter on GPIO 14 when rain sensor is disabled.
         let bad_sensors = SensorSettings {
             flow_pulses_per_liter: 0.2,
             ..SensorSettings::default()
@@ -2124,6 +2178,56 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let conflict_sensors = SensorSettings {
+            rain_enabled: true,
+            rain_gpio_pin: 14,
+            flow_enabled: true,
+            flow_gpio_pin: 14,
+            ..SensorSettings::default()
+        };
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/sensors",
+            Some(&cookie),
+            Some(serde_json::to_value(&conflict_sensors).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let reserved_pin_sensors = SensorSettings {
+            flow_enabled: true,
+            flow_gpio_pin: 17,
+            ..SensorSettings::default()
+        };
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/sensors",
+            Some(&cookie),
+            Some(serde_json::to_value(&reserved_pin_sensors).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let flow_on_gpio14 = SensorSettings {
+            rain_enabled: false,
+            rain_gpio_pin: 14,
+            flow_enabled: true,
+            flow_gpio_pin: 14,
+            flow_pulses_per_liter: 450.0,
+            ..SensorSettings::default()
+        };
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/sensors",
+            Some(&cookie),
+            Some(serde_json::to_value(&flow_on_gpio14).unwrap()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
 
         // 9. TLS endpoint rejects bad custom PEM and generates self-signed cert cleanly
         let (st, _, _) = send_json(

@@ -250,14 +250,20 @@ mod linux_sensors {
                     .into_input_pullup();
                 let tracker = PulseFlowTracker::new(cfg.flow_pulses_per_liter);
                 let counter = tracker.pulse_counter();
-                if let Err(err) = pin.set_async_interrupt(Trigger::RisingEdge, None, move |_| {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }) {
+                // 1 ms debounce filters contact/EMI glitches while supporting pulse rates up to ~500 Hz.
+                if let Err(err) = pin.set_async_interrupt(
+                    Trigger::RisingEdge,
+                    Some(Duration::from_millis(1)),
+                    move |_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    },
+                ) {
                     warn!(%err, pin = cfg.flow_gpio_pin, "failed to attach flow sensor interrupt");
                 } else {
                     info!(
                         pin = cfg.flow_gpio_pin,
                         ppl = cfg.flow_pulses_per_liter,
+                        debounce_ms = 1,
                         "initialized interrupt-driven pulse flow sensor"
                     );
                 }
