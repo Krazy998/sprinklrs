@@ -1104,7 +1104,7 @@
           <label>
             <span class="text-slate-400">
               Leak Alarm (L/min)
-              <HelpTip text="Triggers a leak alarm if flow meets or exceeds this rate while all valves are closed." />
+              <HelpTip text="Triggers a leak alarm if flow stays at or above this rate for 10 consecutive seconds while all valves are closed (after a 15-second post-shutoff settling grace period). Set to 0 to disable." />
             </span>
             <input
               type="number"
@@ -1118,7 +1118,7 @@
           <label>
             <span class="text-slate-400">
               Burst Cutoff (L/min)
-              <HelpTip text="Immediately shuts off all valves if flow during an active run meets or exceeds this threshold (burst pipe / broken sprinkler head)." />
+              <HelpTip text="Shuts off all valves if flow during an active run stays at or above this threshold for 5 consecutive seconds (ignoring brief empty-pipe fill surges)." />
             </span>
             <input
               type="number"

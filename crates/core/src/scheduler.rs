@@ -60,6 +60,13 @@ pub struct SensorInputs {
     pub flow_rate_lpm: f64,
 }
 
+/// Seconds to ignore residual pipe drain / valve closing / turbine spin-down after all valves close.
+const POST_SHUTOFF_FLOW_SETTLE_SECS: u32 = 15;
+/// Consecutive seconds of idle flow >= leak_threshold_lpm (after settle) required to raise FlowLeak.
+const IDLE_LEAK_SUSTAINED_SECS: u32 = 10;
+/// Consecutive seconds of active flow >= burst_threshold_lpm required to trigger FlowBurst shutoff.
+const BURST_SUSTAINED_SECS: u32 = 5;
+
 /// Core deterministic irrigation controller state machine.
 pub struct IrrigationEngine {
     zones: HashMap<ZoneId, ZoneConfig>,
@@ -73,6 +80,9 @@ pub struct IrrigationEngine {
     triggered_marks: HashSet<(u32, Date, u16)>,
     fuse_guard: RuntimeFuseGuard,
     master_post_lag_secs: u32,
+    flow_settle_remaining_secs: u32,
+    idle_leak_streak_secs: u32,
+    flow_burst_streak_secs: u32,
     last_weather_decision: WeatherDecision,
     last_weather_snapshot: Option<WeatherSnapshot>,
     last_sensors: SensorInputs,
@@ -93,6 +103,9 @@ impl IrrigationEngine {
             triggered_marks: HashSet::new(),
             fuse_guard: RuntimeFuseGuard::new(Duration::from_secs(3600)),
             master_post_lag_secs: 0,
+            flow_settle_remaining_secs: 0,
+            idle_leak_streak_secs: 0,
+            flow_burst_streak_secs: 0,
             last_weather_decision: WeatherDecision::default(),
             last_weather_snapshot: None,
             last_sensors: SensorInputs::default(),
@@ -136,6 +149,15 @@ impl IrrigationEngine {
     }
 
     pub fn pause(&mut self) {
+        if !self.paused
+            && self
+                .queue
+                .iter()
+                .any(|i| i.state == QueueItemState::Running)
+        {
+            self.flow_settle_remaining_secs = POST_SHUTOFF_FLOW_SETTLE_SECS;
+            self.idle_leak_streak_secs = 0;
+        }
         self.paused = true;
     }
 
@@ -154,6 +176,8 @@ impl IrrigationEngine {
     pub fn clear_safety_alarms(&mut self) {
         self.leak_alarm = false;
         self.last_safety_trip = None;
+        self.idle_leak_streak_secs = 0;
+        self.flow_burst_streak_secs = 0;
     }
 
     /// Queues a manual quick-run for a zone (bypasses rain delay and weather skip).
@@ -332,9 +356,13 @@ impl IrrigationEngine {
     pub fn stop_zone(&mut self, zone_id: ZoneId, now: Timestamp) -> Vec<RunLogEntry> {
         let mut logs = Vec::new();
         let mut kept = Vec::with_capacity(self.queue.len());
+        let mut stopped_running = false;
         let zones = &self.zones;
         for item in self.queue.drain(..) {
             if item.zone_id == zone_id {
+                if item.state == QueueItemState::Running {
+                    stopped_running = true;
+                }
                 if let Some(log) = finalize_log(zones, &item, now) {
                     logs.push(log);
                 }
@@ -343,6 +371,10 @@ impl IrrigationEngine {
             }
         }
         self.queue = kept;
+        if stopped_running {
+            self.flow_settle_remaining_secs = POST_SHUTOFF_FLOW_SETTLE_SECS;
+            self.idle_leak_streak_secs = 0;
+        }
         logs
     }
 
@@ -354,20 +386,32 @@ impl IrrigationEngine {
             .position(|i| i.state == QueueItemState::Running)
             .or_else(|| (!self.queue.is_empty()).then_some(0))?;
         let removed = self.queue.remove(idx);
+        if removed.state == QueueItemState::Running {
+            self.flow_settle_remaining_secs = POST_SHUTOFF_FLOW_SETTLE_SECS;
+            self.idle_leak_streak_secs = 0;
+        }
         finalize_log(&self.zones, &removed, now)
     }
 
     /// Clears the entire queue and de-energizes all valves immediately (emergency stop).
     pub fn emergency_stop_all(&mut self, now: Timestamp) -> Vec<RunLogEntry> {
         let mut logs = Vec::new();
+        let mut had_running = self.master_post_lag_secs > 0;
         let zones = &self.zones;
         for item in self.queue.drain(..) {
+            if item.state == QueueItemState::Running {
+                had_running = true;
+            }
             if let Some(log) = finalize_log(zones, &item, now) {
                 logs.push(log);
             }
         }
         self.master_post_lag_secs = 0;
         self.fuse_guard.clear_active();
+        if had_running {
+            self.flow_settle_remaining_secs = POST_SHUTOFF_FLOW_SETTLE_SECS;
+            self.idle_leak_streak_secs = 0;
+        }
         logs
     }
 
@@ -426,37 +470,69 @@ impl IrrigationEngine {
             self.queue = kept;
         }
 
-        // 3. Flow sensor burst / idle-leak check
+        // 3. Flow sensor burst / idle-leak check (with post-shutoff hydraulic settle & sustained timers)
         if self.settings.sensors.flow_enabled {
-            let any_running = self
-                .queue
-                .iter()
-                .any(|i| i.state == QueueItemState::Running);
-            if any_running && sensors.flow_rate_lpm >= self.settings.sensors.burst_threshold_lpm {
-                let trip = SafetyTrip::FlowBurst {
-                    flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
-                };
-                warn!(%trip, "flow burst detected — triggering emergency all-off");
-                self.leak_alarm = true;
-                self.last_safety_trip = Some(trip.to_string());
-                outcome.safety_trips.push(trip);
-                outcome
-                    .completed_runs
-                    .extend(self.emergency_stop_all(now_utc));
-                return outcome;
-            } else if !any_running
-                && sensors.flow_rate_lpm >= self.settings.sensors.leak_threshold_lpm
-            {
-                let trip = SafetyTrip::FlowLeak {
-                    flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
-                };
-                if !self.leak_alarm {
-                    warn!(%trip, "idle flow leak detected while all valves closed");
-                    self.leak_alarm = true;
-                    self.last_safety_trip = Some(trip.to_string());
-                    outcome.safety_trips.push(trip);
+            let any_running = !self.paused
+                && self
+                    .queue
+                    .iter()
+                    .any(|i| i.state == QueueItemState::Running);
+            let any_valve_open = any_running || (!self.paused && self.master_post_lag_secs > 0);
+
+            if any_valve_open {
+                // Keep arming the post-shutoff settling grace period while any valve is open.
+                self.flow_settle_remaining_secs = POST_SHUTOFF_FLOW_SETTLE_SECS;
+                self.idle_leak_streak_secs = 0;
+
+                if self.settings.sensors.burst_threshold_lpm > 0.0
+                    && sensors.flow_rate_lpm >= self.settings.sensors.burst_threshold_lpm
+                {
+                    self.flow_burst_streak_secs =
+                        self.flow_burst_streak_secs.saturating_add(dt_secs);
+                    if self.flow_burst_streak_secs >= BURST_SUSTAINED_SECS {
+                        let trip = SafetyTrip::FlowBurst {
+                            flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
+                        };
+                        warn!(%trip, "sustained flow burst detected — triggering emergency all-off");
+                        self.leak_alarm = true;
+                        self.last_safety_trip = Some(trip.to_string());
+                        self.flow_burst_streak_secs = 0;
+                        outcome.safety_trips.push(trip);
+                        outcome
+                            .completed_runs
+                            .extend(self.emergency_stop_all(now_utc));
+                        return outcome;
+                    }
+                } else {
+                    self.flow_burst_streak_secs = 0;
+                }
+            } else {
+                self.flow_burst_streak_secs = 0;
+                if self.flow_settle_remaining_secs > 0 {
+                    // Allow closing diaphragm solenoids and flow meter impellers to settle.
+                    self.flow_settle_remaining_secs =
+                        self.flow_settle_remaining_secs.saturating_sub(dt_secs);
+                    self.idle_leak_streak_secs = 0;
+                } else if self.settings.sensors.leak_threshold_lpm > 0.0
+                    && sensors.flow_rate_lpm >= self.settings.sensors.leak_threshold_lpm
+                {
+                    self.idle_leak_streak_secs = self.idle_leak_streak_secs.saturating_add(dt_secs);
+                    if self.idle_leak_streak_secs >= IDLE_LEAK_SUSTAINED_SECS && !self.leak_alarm {
+                        let trip = SafetyTrip::FlowLeak {
+                            flow_lpm_tenths: (sensors.flow_rate_lpm * 10.0).round() as u32,
+                        };
+                        warn!(%trip, "sustained idle flow leak detected while all valves closed");
+                        self.leak_alarm = true;
+                        self.last_safety_trip = Some(trip.to_string());
+                        outcome.safety_trips.push(trip);
+                    }
+                } else {
+                    self.idle_leak_streak_secs = 0;
                 }
             }
+        } else {
+            self.flow_burst_streak_secs = 0;
+            self.idle_leak_streak_secs = 0;
         }
 
         // 4. If paused, keep queue intact but de-energize all valves
@@ -1537,5 +1613,83 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn flow_leak_and_burst_require_settle_and_sustained_duration() {
+        let z1 = ZoneConfig::default_for(1);
+        let mut settings = SystemSettings::default();
+        settings.sensors.flow_enabled = true;
+        settings.sensors.leak_threshold_lpm = 0.5;
+        settings.sensors.burst_threshold_lpm = 50.0;
+
+        let mut engine = IrrigationEngine::new(vec![z1], vec![], settings);
+        engine.enqueue_manual(ZoneId(1), 60);
+
+        let now = Timestamp::now();
+        let t0 = Instant::now();
+        let mut sec = 0u64;
+        let step = |eng: &mut IrrigationEngine, sec: &mut u64, flow: f64| -> TickOutcome {
+            let out = eng.tick(
+                now + SignedDuration::from_secs(*sec as i64),
+                t0 + Duration::from_secs(*sec),
+                WeatherDecision::default(),
+                SensorInputs {
+                    rain_detected: false,
+                    soil_wet: false,
+                    flow_rate_lpm: flow,
+                },
+                1,
+            );
+            *sec += 1;
+            out
+        };
+
+        // Tick 0 starts zone; ticks 1..=3 simulate a brief 3s pipe-fill burst spike (must NOT trip).
+        assert!(step(&mut engine, &mut sec, 0.0).safety_trips.is_empty());
+        for _ in 0..3 {
+            assert!(step(&mut engine, &mut sec, 65.0).safety_trips.is_empty());
+        }
+        // Normal flow resets burst streak.
+        assert!(step(&mut engine, &mut sec, 12.0).safety_trips.is_empty());
+
+        // Stop the zone manually, then simulate 10s of residual valve closing / impeller spin-down.
+        engine.stop_zone(ZoneId(1), now + SignedDuration::from_secs(sec as i64));
+        for _ in 0..10 {
+            let out = step(&mut engine, &mut sec, 7.3);
+            assert!(
+                out.safety_trips.is_empty(),
+                "residual post-shutoff flow must not falsely trigger FlowLeak"
+            );
+        }
+        // Flow drops to 0 for the rest of the 15s settle window + extra idle ticks.
+        for _ in 0..10 {
+            assert!(step(&mut engine, &mut sec, 0.0).safety_trips.is_empty());
+        }
+
+        // Now simulate a REAL sustained idle leak (3.0 L/min): first 9s no alarm, 10th second trips!
+        for _ in 0..9 {
+            assert!(step(&mut engine, &mut sec, 3.0).safety_trips.is_empty());
+        }
+        let leak_out = step(&mut engine, &mut sec, 3.0);
+        assert_eq!(leak_out.safety_trips.len(), 1);
+        assert_eq!(
+            leak_out.safety_trips[0].to_string(),
+            "idle flow leak detected (3.0 L/min while valves closed)"
+        );
+
+        // Clear alarm, start zone again, and confirm 5 consecutive seconds of burst flow triggers shutoff.
+        engine.clear_safety_alarms();
+        engine.enqueue_manual(ZoneId(1), 60);
+        assert!(step(&mut engine, &mut sec, 0.0).safety_trips.is_empty());
+        for _ in 0..4 {
+            assert!(step(&mut engine, &mut sec, 65.0).safety_trips.is_empty());
+        }
+        let burst_out = step(&mut engine, &mut sec, 65.0);
+        assert_eq!(burst_out.safety_trips.len(), 1);
+        assert_eq!(
+            burst_out.safety_trips[0].to_string(),
+            "flow burst detected (65.0 L/min) — emergency shutoff"
+        );
     }
 }
