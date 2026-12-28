@@ -1,8 +1,9 @@
 name: Dependabot Auto-Merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -12,23 +13,88 @@ jobs:
   auto-merge:
     name: Auto-merge minor & patch updates
     runs-on: ubuntu-24.04
-    if: github.actor == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v2
-        with:
-          github-token: "${{ secrets.GITHUB_TOKEN }}"
-
-      - name: Approve and enable auto-merge for minor/patch updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+      - name: Approve and enable auto-merge for minor/patch Dependabot PR
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPO: ${{ github.repository }}
         run: |
-          # Best-effort approval in case branch ruleset requires 1 approving review
-          gh pr review --approve "$PR_URL" || true
-          # GitHub will only merge after all required CI checks pass
-          gh pr merge --auto --squash "$PR_URL"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["REPO"]
+          head_branch = os.environ["HEAD_BRANCH"]
+
+          out = subprocess.check_output(
+              [
+                  "gh",
+                  "pr",
+                  "list",
+                  "--repo",
+                  repo,
+                  "--state",
+                  "open",
+                  "--head",
+                  head_branch,
+                  "--json",
+                  "number,title,url,author,headRefName",
+              ],
+              text=True,
+          )
+          prs = json.loads(out)
+          if not prs:
+              print(f"No open PR found for branch {head_branch}; skipping.")
+              raise SystemExit(0)
+
+          pr = prs[0]
+          author = (pr.get("author") or {}).get("login", "")
+          if author not in {"dependabot", "app/dependabot", "dependabot[bot]"}:
+              print(f"PR #{pr['number']} author is {author!r}, not dependabot; skipping.")
+              raise SystemExit(0)
+
+          title = pr["title"]
+          branch = pr["headRefName"]
+          pr_url = pr["url"]
+
+          # 1) Grouped minor-and-patch PRs defined in .github/dependabot.yml
+          is_grouped_minor_patch = any(
+              token in branch
+              for token in (
+                  "rust-minor-and-patch",
+                  "frontend-minor-and-patch",
+                  "actions-minor-and-patch",
+              )
+          )
+
+          # 2) Individual non-major PRs (e.g. security updates that bypass groups)
+          is_single_minor_patch = False
+          m = re.search(
+              r"from\s+v?(\d+)(?:\.(\d+))?(?:\.\d+)?\s+to\s+v?(\d+)(?:\.(\d+))?(?:\.\d+)?",
+              title,
+              re.IGNORECASE,
+          )
+          if m:
+              old_maj, old_min = int(m.group(1)), int(m.group(2) or 0)
+              new_maj, new_min = int(m.group(3)), int(m.group(4) or 0)
+              if old_maj > 0 and old_maj == new_maj:
+                  is_single_minor_patch = True
+              elif old_maj == 0 and new_maj == 0 and old_min == new_min:
+                  # For 0.x crates, treat 0.x.y -> 0.x.z as patch (0.23 -> 0.24 is breaking)
+                  is_single_minor_patch = True
+
+          if not (is_grouped_minor_patch or is_single_minor_patch):
+              print(f"Skipping PR #{pr['number']} ({title!r}): looks like a major/breaking update.")
+              raise SystemExit(0)
+
+          print(f"Approving and enabling auto-merge for PR #{pr['number']}: {title}")
+          subprocess.run(["gh", "pr", "review", "--approve", pr_url], check=False)
+          subprocess.run(["gh", "pr", "merge", "--auto", "--squash", pr_url], check=True)
+          PY

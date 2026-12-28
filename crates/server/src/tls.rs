@@ -25,6 +25,11 @@ use tracing::{debug, info, warn};
 const SELF_SIGNED_CERT_FILE: &str = "selfsigned.crt";
 const SELF_SIGNED_KEY_FILE: &str = "selfsigned.key";
 
+/// Returns the unified `aws-lc-rs` crypto provider for `rustls` builders.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Installs the unified `aws-lc-rs` crypto provider for `rustls` (shared by HTTPS, `reqwest`, and MQTTS).
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -153,7 +158,9 @@ pub fn validate_pem_pair(
     let key = PrivateKeyDer::from_pem_slice(key_trimmed.as_bytes())
         .map_err(|e| format!("invalid private key PEM: {e}"))?;
 
-    let mut cfg = rustls::ServerConfig::builder()
+    let mut cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("certificate and private key mismatch or invalid: {e}"))?;

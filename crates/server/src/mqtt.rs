@@ -76,7 +76,9 @@ impl ServerCertVerifier for NoCertificateVerification {
 
 fn build_tls_client_config(cfg: &MqttSettings) -> Result<Arc<ClientConfig>, String> {
     if cfg.tls_insecure_skip_verify {
-        let client_cfg = ClientConfig::builder()
+        let client_cfg = ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("failed to configure MQTT TLS protocol versions: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth();
@@ -111,7 +113,9 @@ fn build_tls_client_config(cfg: &MqttSettings) -> Result<Arc<ClientConfig>, Stri
         }
     }
 
-    let client_cfg = ClientConfig::builder()
+    let client_cfg = ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure MQTT TLS protocol versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(client_cfg))
