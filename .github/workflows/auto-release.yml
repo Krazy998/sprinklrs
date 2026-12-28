@@ -1,0 +1,133 @@
+name: Auto Release
+
+on:
+  schedule:
+    # Run Monday & Thursday evenings (UTC) after Dependabot PRs have merged and passed CI
+    - cron: "0 18 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version segment to bump"
+        type: choice
+        default: "patch"
+        options:
+          - patch
+          - minor
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  auto-release:
+    name: Cut Patch Release if Runtime Changed
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify RELEASE_BOT_TOKEN is configured
+        env:
+          HAS_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::RELEASE_BOT_TOKEN secret is not set. Create a fine-grained PAT (Contents: Read & write on this repo) owned by a repo admin so it can push the version bump + tag and trigger release.yml."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN }}
+
+      - name: Check for runtime changes since last release tag
+        id: check
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0 --match "v*")
+          echo "last_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
+          echo "Latest release tag on main: $LAST_TAG"
+
+          if git diff --quiet "${LAST_TAG}..HEAD" -- Cargo.toml Cargo.lock crates/ web/; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "No runtime changes (Cargo.toml, Cargo.lock, crates/, web/) since $LAST_TAG; skipping release."
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "Runtime changes detected since $LAST_TAG:"
+            git log --oneline "${LAST_TAG}..HEAD" -- Cargo.toml Cargo.lock crates/ web/
+          fi
+
+      - name: Bump workspace version and update Cargo.lock
+        if: steps.check.outputs.should_release == 'true'
+        id: bump
+        env:
+          BUMP_KIND: ${{ inputs.bump || 'patch' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          cargo_toml = Path("Cargo.toml")
+          cargo_lock = Path("Cargo.lock")
+
+          toml_text = cargo_toml.read_text(encoding="utf-8")
+          m = re.search(
+              r'(\[workspace\.package\]\s+version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")',
+              toml_text,
+          )
+          if not m:
+              raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
+
+          major, minor, patch = int(m.group(2)), int(m.group(3)), int(m.group(4))
+          old_ver = f"{major}.{minor}.{patch}"
+          bump_kind = os.environ.get("BUMP_KIND", "patch")
+
+          if bump_kind == "minor":
+              new_ver = f"{major}.{minor + 1}.0"
+          else:
+              new_ver = f"{major}.{minor}.{patch + 1}"
+
+          # Ensure target tag does not already exist
+          tag = f"v{new_ver}"
+          exists = subprocess.run(
+              ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          )
+          if exists.returncode == 0:
+              raise SystemExit(f"Tag {tag} already exists; refusing to overwrite.")
+
+          new_toml = toml_text[:m.start(2)] + new_ver + toml_text[m.end(4):]
+          cargo_toml.write_text(new_toml, encoding="utf-8")
+
+          lock_text = cargo_lock.read_text(encoding="utf-8")
+          new_lock, count = re.subn(
+              r'(name = "sprinklrs-[^"]+"\nversion = ")' + re.escape(old_ver) + r'(")',
+              rf'\g<1>{new_ver}\g<2>',
+              lock_text,
+          )
+          if count == 0:
+              raise SystemExit(f"Could not find sprinklrs-* entries at version {old_ver} in Cargo.lock")
+          cargo_lock.write_text(new_lock, encoding="utf-8")
+
+          print(f"Bumped workspace version: {old_ver} -> {new_ver} ({count} Cargo.lock entries updated)")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={new_ver}\n")
+              f.write(f"tag={tag}\n")
+          PY
+
+      - name: Commit version bump, tag, and push (triggers Release workflow)
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          NEW_TAG: ${{ steps.bump.outputs.tag }}
+          NEW_VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore(release): bump version to ${NEW_TAG}"
+          git tag -a "${NEW_TAG}" -m "sprinklrs ${NEW_TAG}"
+          git push origin main "${NEW_TAG}"
+          echo "Pushed ${NEW_TAG}; Release workflow will build and sign ARM binaries."

@@ -24,10 +24,12 @@ SECTION_ORDER = [
     ("ui", "UI & Home Assistant"),
     ("fixes", "Bug Fixes"),
     ("improvements", "Improvements"),
+    ("dependencies", "Dependencies"),
     ("maintenance", "Maintenance & Docs"),
 ]
 
 UI_SCOPES = {"ui", "web", "frontend", "homeassistant", "ha", "card", "pwa"}
+DEP_SCOPES = {"deps", "deps-dev"}
 SKIP_PATTERNS = [
     re.compile(r"^chore(\([^)]+\))?:\s*bump version\b", re.IGNORECASE),
     re.compile(r"^chore\(release\):", re.IGNORECASE),
@@ -150,6 +152,8 @@ def classify_commit(subject: str) -> tuple[str, str | None, str]:
         return ("fixes", scope_fmt, desc)
     if ctype in {"perf", "refactor"}:
         return ("improvements", scope_fmt, desc)
+    if scope_lower in DEP_SCOPES:
+        return ("dependencies", None, desc)
     return ("maintenance", scope_fmt, desc)
 
 
@@ -187,7 +191,7 @@ def build_release_notes(tag: str, repo: str | None) -> str:
             continue
 
         sec_key, scope_fmt, desc = classify_commit(subject)
-        body_bullets = extract_body_bullets(body)
+        body_bullets = [] if sec_key == "dependencies" else extract_body_bullets(body)
 
         if len(body_bullets) >= 2:
             entries = body_bullets
